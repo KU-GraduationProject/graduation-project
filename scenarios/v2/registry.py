@@ -399,6 +399,30 @@ SCENARIO_REGISTRY_V2 = [
         "batch": 4,
         "pair": ["s1_b_recon_scan"],
     },
+    # 2차 B군 — 주입·정리 구현 (batch 5). 설계는 docs/scenarios-v2/BATCH2_DEFERRED.md.
+    # 관측 경로가 생겼고 안전한 것만 구현한다(S1-d). 나머지 B군은 아래 주석과 PR 본문에 보류 사유를 남긴다.
+    {
+        "id": "s1_d_file_scrape",
+        "label": "파일 경로 남용 (/files/ 대량 다운로드)",
+        "incident_class": "attack",
+        "threat_level": "medium",
+        "expected_action": "NOTIFY",         # 경로 차단(BLOCK_PATH) 조치가 없어 알림으로 대체
+        "expected_action_ideal": "BLOCK_PATH",
+        "targets": ["nginx /files/ 경로", "다운로드 출발지"],
+        "module": "v2.s1d_file_scrape",
+        "external_tool": None,
+        "evidence": ["nginx_log", "metric"],
+        "attack_id": "T1530",
+        "batch": 5,
+        "notes": "존재하는 공개 키 대량 GET(읽기만, 열거는 S1-b). 증거는 nginx /files/ 집계가 주, "
+                 "MinIO 전송 메트릭이 보조(측정 PC 수집 확인).",
+    },
+    # 보류(코드 없음, 설계만 유지 — 사유는 docs/scenarios-v2/BATCH2_DEFERRED.md 와 PR 본문):
+    #   S3-a 다른 컨테이너 직접 접속: leafy-net 브리지 전체 캡처 없음 → backend 외 출발지 증거 없음.
+    #   S3-b 무단 컨테이너 접속: Docker 이벤트(exec/create) 수집기 없음 → 관측 채널 없음.
+    #   F2-b DB 중단·지연 / F2-d 외부 API 장애: backend netns 한정 차단+워치독 해제 안전 설계가 먼저.
+    #   F2-e 앱 커넥션 풀 누수: dev 전용 테스트 훅/JVM 에이전트 = 앱·이미지 변경 필요(이미지 고정 규칙과 충돌).
+    #   F1-d 저장 공간 고갈: 전용 tmpfs/루프백 볼륨 설계 전엔 실데이터 손상 위험.
 ]
 
 # 배치 ②·③ 항목(S2-a / F2-c / F3-a / S2-c / C-a / C-c / C-e / C-g / C-n)은
