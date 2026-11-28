@@ -75,11 +75,12 @@ def rule(name, expr, ident, description, category="security", hold="0m"):
             "annotations": {"container": ident["target"], "summary": name, "description": description}}
 
 
-def json_fields(stream, strings, numbers=()):
+def json_fields(stream, strings, numbers=(), nulls=()):
     # Validate the entire JSON object and original field types before extracting.
     # Aliases keep attacker-controlled body keys from shadowing trusted labels.
     checks = [f'(eq (printf "%T" (index $o "{k}")) "string")' for k in strings]
     checks += [f'(eq (printf "%T" (index $o "{k}")) "float64")' for k in numbers]
+    checks += [f'(eq (printf "%T" (index $o "{k}")) "<nil>")' for k in nulls]
     valid = (' | label_format v2_valid=`{{ $o := fromJson (__line__) }}'
              '{{ if eq (printf "%T" $o) "map[string]interface {}" }}{{ if and '
              + ' '.join(checks) + ' }}true{{end}}{{end}}` | v2_valid="true"')
@@ -172,4 +173,125 @@ def build(release, config, allowlist):
                          "Database rows visited per second, not rows exfiltrated. Backup can also match; notify only.", hold="30s"))
     else:
         excluded.append("DB read surge: verified pg_stat_database_tup_returned exporter missing")
+    return logs, prom, excluded
+
+
+# ── All-in-one (one machine runs Leafy + AIOps from docker-compose.yml) ──────
+# Identity comes from compose-fixed container names, never from per-machine IDs,
+# addresses or container recreation. Loki app streams carry service/container_name/
+# runtime (their `source` label is stdout/stderr, not a producer). Zeek events carry
+# observer="network-observer" and observer_instance=null.
+ALLINONE = {
+    "site": "allinone", "source": "allinone-compose",
+    "targets": {"frontend": "leafy-frontend", "backend": "leafy-backend", "minio": "leafy-minio", "db": "leafy-db"},
+    "network": {"observer": "network-observer", "observer_instance": None},
+    "postgres_exporter": {"job": "postgres-exporter", "instance": "postgres-exporter:9187", "database": "leafy"},
+}
+# Real traversal only (raw, single or double encoded); known-path probes such as
+# /.git/config or /.env are reconnaissance and stay with V2ReconScan.
+TRAVERSAL_PATTERN = r"(?is).*(?:(?:\.|%2e|%252e){2}(?:/|\\|%2f|%5c|%252f|%255c)|(?:/|%2f|%252f)etc(?:/|%2f|%252f)(?:passwd|shadow)).*"
+DB_SLOTS_PATTERN = r"FATAL: +(?:sorry, too many clients already|remaining connection slots are reserved for)"
+
+
+def validate_allinone(config):
+    if not isinstance(config, dict) or set(config) != {"version", "mode", "thresholds", "targets", "network", "postgres_exporter"}:
+        raise ValueError("all-in-one profile requires version/mode/thresholds/targets/network/postgres_exporter")
+    if type(config["version"]) is not int or config["version"] != 1 or config["mode"] != "allinone":
+        raise ValueError("all-in-one profile version 1 / mode allinone required")
+    if config["thresholds"] != DEFAULTS or any(type(v) is not int for v in config["thresholds"].values()):
+        raise ValueError("all-in-one keeps the #85 default thresholds")
+    targets = config["targets"]
+    if (not isinstance(targets, dict) or not targets
+            or any(type(n) is not str or ALLINONE["targets"].get(s) != n for s, n in targets.items())):
+        raise ValueError("all-in-one targets must be the compose-fixed container names")
+    if config["network"] is not None and (config["network"] != ALLINONE["network"] or "backend" not in targets):
+        raise ValueError("all-in-one network requires the compose zeek observer on backend")
+    if config["postgres_exporter"] is not None and (config["postgres_exporter"] != ALLINONE["postgres_exporter"] or "db" not in targets):
+        raise ValueError("all-in-one DB requires the compose postgres-exporter for leafy-db")
+
+
+def allinone_network_pipeline(config, event_type="connection"):
+    net = config["network"]
+    p = json_fields(selector({"log_type": "network", "src_service": "backend", "event_type": event_type}),
+                    ("observer", "src_container", "src_service", "event_type", "dst_service", "dst_ip", "connection_id", "protocol"),
+                    ("dst_port",), ("observer_instance",))
+    return (p + ' | v2_observer=' + json.dumps(net["observer"])
+            + ' | v2_src_container=' + json.dumps(config["targets"]["backend"])
+            + ' | v2_src_service="backend" | v2_event_type=' + json.dumps(event_type)
+            + ' | v2_protocol=~"tcp|udp" | v2_connection_id!="" | v2_dst_ip!="" | v2_dst_port >= 1 | v2_dst_port <= 65535 | __error__=""')
+
+
+def build_allinone(config, allowlist):
+    """Return (loki_rules, prometheus_rules, excluded) for the default compose stack."""
+    validate_allinone(config)
+    t, targets = config["thresholds"], config["targets"]
+    logs, prom, excluded = [], [], []
+    def ident(service):
+        return {"site": ALLINONE["site"], "source": ALLINONE["source"], "service": service,
+                "runtime": "container", "target": targets[service]}
+    def stream(service, **extra):
+        return selector({"service": service, "container_name": targets[service], "runtime": "container", **extra})
+    if "frontend" in targets:
+        i = ident("frontend")
+        p = json_fields(stream("frontend", log_format="json"), ("status",))
+        p += ' | v2_status >= 400 | v2_status < 500 | __error__=""'
+        logs.append(rule("V2ReconScan", f"sum(count_over_time({p} [1m])) > 50", i,
+                         "4xx surge is a scan symptom; compare normal broken links. Notify only."))
+        p = json_fields(stream("frontend", log_format="json"), ("request_uri",))
+        p += " | v2_request_uri=~" + json.dumps(TRAVERSAL_PATTERN)
+        r = rule("PathTraversalAttempt", f"sum(count_over_time({p} [2m])) > 0", i,
+                 "Request URI contains ../ (raw or encoded) or /etc/passwd. Known-path probes (/.git, /.env) are V2ReconScan.")
+        r["labels"]["severity"] = "critical"
+        logs.append(r)
+    if "backend" in targets:
+        i = ident("backend")
+        s = stream("backend")
+        logs.append(rule("V2LoginBruteForce", f'sum(count_over_time({s} |= "[AUTH] 로그인 실패" [2m])) >= {t["login_failures"]}', i,
+                         "Aggregate authentication failures; no account identity or lock permission."))
+        logs.append(rule("V2DependencyErrors", f'sum(count_over_time({s} |~ {json.dumps(DEPENDENCY_PATTERN)} [2m])) >= {t["dependency_errors"]}', i,
+                         "Object-store/SDK connection errors; inspect outage versus deployment/configuration failure.", "infra"))
+    if config["network"]:
+        p = allinone_network_pipeline(config)
+        ext = unauthorized(p, allowlist)
+        ext += ' | json v2_bytes_sent="bytes_sent" | v2_bytes_sent!="" | v2_bytes_sent >= 0 | v2_bytes_sent <= 4096 | __error__=""'
+        conns = f'sum by (v2_dst_ip, v2_dst_port, v2_protocol, v2_connection_id) (count_over_time({ext} [5m]))'
+        logs.append(rule("V2RepeatedExternalConnections", f'count by (v2_dst_ip, v2_dst_port, v2_protocol) ({conns}) >= {t["external_connections"]}',
+                         ident("backend"), "Repeated small connections outside allowlist; periodicity/C2 intent require RCA."))
+        private = r"^(10\..*|192\.168\..*|172\.(1[6-9]|2[0-9]|3[01])\..*)$"
+        endpoints = f'sum by (v2_dst_ip, v2_dst_port, v2_protocol) (count_over_time({p} | v2_dst_ip=~{json.dumps(private)} [2m]))'
+        logs.append(rule("V2InternalPortScan", f'count({endpoints}) >= {t["internal_endpoints"]}', ident("backend"),
+                         "Distinct internal IP/port fan-out; verify authorized maintenance before isolation."))
+        excluded.append("V2UnauthorizedDataTransfer/V2UnauthorizedTransferEarly: existing UnauthorizedDataTransfer/"
+                        "UnauthorizedTransferEarly (Pipeline rulegen, same allowlist) already cover the same all-in-one events")
+    else:
+        excluded.append("Network signals: compose zeek observer missing")
+    if "db" in targets:
+        i = ident("db")
+        s = stream("db")
+        r = rule("UnauthorizedDBAccess", f'sum(count_over_time({s} |= "authentication failed" [2m])) > 3', i,
+                 "More than 3 PostgreSQL authentication failures in 2m on leafy-db.")
+        r["labels"]["severity"] = "critical"
+        logs.append(r)
+        r = rule("DBConnectionLimit", f'sum(count_over_time({s} |~ {json.dumps(DB_SLOTS_PATTERN)} [2m])) > 0', i,
+                 "leafy-db refused a connection for lack of server slots (FATAL too many clients / reserved slots).", "infra")
+        r["labels"]["severity"] = "critical"
+        logs.append(r)
+    if config["postgres_exporter"]:
+        e = config["postgres_exporter"]
+        labels = {"job": e["job"], "instance": e["instance"], "datname": e["database"]}
+        prom.append(rule("V2DBReadSurge", f'sum(rate(pg_stat_database_tup_returned{selector(labels)}[2m])) > {t["db_rows_per_second"]}',
+                         ident("db"), "Database rows visited per second, not rows exfiltrated. Backup can also match.", hold="30s"))
+    else:
+        excluded.append("DB read surge: compose postgres-exporter missing")
+    # Attack-shaped CPU: sustained container CPU while nginx request rate did not rise.
+    # HighCpuUsage (alert.rules.yml) stays as is. Same 0.5 core level; 2m hold exceeds the
+    # C-b short spike (<=60s) and its request increase also excludes it. Missing nginx
+    # data never fires (no claim that traffic stayed flat without seeing it).
+    traffic_flat = ("sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m] offset 2m)) + 1")
+    for service, name in targets.items():
+        cpu = (f'sum(irate(container_cpu_usage_seconds_total{{id=~"/docker/.+",cpu="total"}}[30s])'
+               f' * on(id) group_left(name) container_name_info{{name={json.dumps(name)}}}) > 0.5')
+        prom.append(rule("CpuSaturationWithoutTraffic", f"({cpu}) and on() ({traffic_flat})", ident(service),
+                         "Container CPU >0.5 core for 2m while nginx request rate did not increase (process-driven load suspect).",
+                         hold="2m"))
     return logs, prom, excluded

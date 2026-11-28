@@ -1,0 +1,101 @@
+"""Generate scenario-v2 rules for the default all-in-one docker-compose.yml.
+
+Inputs are repository files only (compose container names, zeek observer config,
+Prometheus scrape job, shared allowlist). No network, daemon or reload.
+  python tools/rulepack/generate_v2_allinone.py          # write the two rule files
+  python tools/rulepack/generate_v2_allinone.py --check  # exit 1 if they are stale
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import scenario_v2 as v2
+
+ROOT = Path(__file__).resolve().parents[2]
+# The all-in-one Loki ruler mounts monitoring/loki/rules-allinone (docker-compose.yml).
+# Legacy files under monitoring/loki/rules stay byte-identical: they are frozen
+# inputs of the M2-M5 generators and of Pipeline rulegen. Only their copies here
+# drop the alerts that the all-in-one rules replace, so one event alerts once.
+OUTPUTS = {"loki": ROOT / "monitoring/loki/rules-allinone/fake/v2-allinone.rules.yml",
+           "legacy": ROOT / "monitoring/loki/rules-allinone/fake/legacy.rules.yml",
+           "prometheus": ROOT / "monitoring/prometheus/rules/v2-allinone.rules.yml"}
+LEGACY = ("monitoring/loki/rules/fake/security-rules.yml", "monitoring/loki/rules/fake/network-allowlist.yml")
+# replaced alert -> replacement (same event, one alert)
+REPLACED = {"VulnerabilityScanningDetected": "V2ReconScan (same 4xx >50/1m, scoped to leafy-frontend)",
+            "PathTraversalAttempt": "PathTraversalAttempt (all-in-one: real traversal only; /.git /.env probes -> V2ReconScan)",
+            "UnauthorizedDBAccess": "UnauthorizedDBAccess (all-in-one: scoped to leafy-db)"}
+HEADER = ("# ⚠ 자동 생성 파일 — 손으로 고치지 말 것. 2차 V2 룰팩 올인원 모드 (#85)\n"
+          "# 재생성: python tools/rulepack/generate_v2_allinone.py  (검사: --check)\n")
+
+
+def profile_from_repo(root=ROOT):
+    """Read identities the compose stack actually fixes; validate_allinone rejects anything else."""
+    compose = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]
+    targets = {s: compose[s]["container_name"] for s in ("frontend", "backend", "minio", "db") if s in compose}
+    network = None
+    zeek = compose.get("network-observer-zeek")
+    if zeek and zeek.get("network_mode") == "service:backend":
+        observer = yaml.safe_load((root / "aiops/network-observer/config/observer.yml").read_text())["observer"]
+        network = {"observer": observer["name"], "observer_instance": observer["instance"]}
+    exporter = None
+    prom = yaml.safe_load((root / "monitoring/prometheus/prometheus.yml").read_text())
+    for job in prom["scrape_configs"]:
+        if job["job_name"] == "postgres-exporter" and "postgres-exporter" in compose:
+            dsn = compose["postgres-exporter"]["environment"]["DATA_SOURCE_NAME"]
+            exporter = {"job": job["job_name"], "instance": job["static_configs"][0]["targets"][0],
+                        "database": dsn.rsplit("/", 1)[1].split("?", 1)[0]}
+    return {"version": 1, "mode": "allinone", "thresholds": dict(v2.DEFAULTS),
+            "targets": targets, "network": network, "postgres_exporter": exporter}
+
+
+def legacy_copy(root=ROOT):
+    groups, dropped = [], []
+    for path in LEGACY:
+        for group in yaml.safe_load((root / path).read_text())["groups"]:
+            keep = [r for r in group["rules"] if r["alert"] not in REPLACED]
+            dropped += [r["alert"] for r in group["rules"] if r["alert"] in REPLACED]
+            groups.append({**group, "rules": keep})
+    if sorted(dropped) != sorted(REPLACED):
+        raise ValueError("legacy rules to replace not found exactly once: " + ", ".join(sorted(dropped)))
+    note = "".join("# 원본: " + p + "\n" for p in LEGACY)
+    note += "".join("# 대체되어 뺌: " + k + " -> " + v + "\n" for k, v in REPLACED.items())
+    return HEADER + note + yaml.safe_dump({"groups": groups}, allow_unicode=True, sort_keys=False)
+
+
+def render(config, allowlist):
+    logs, prom, excluded = v2.build_allinone(config, allowlist)
+    note = "".join("# 제외: " + e + "\n" for e in excluded)
+    return {
+        "legacy": legacy_copy(),
+        "loki": HEADER + note + yaml.safe_dump({"groups": [{"name": "scenario-v2-allinone-logs", "interval": "5s", "rules": logs}]},
+                                              allow_unicode=True, sort_keys=False),
+        "prometheus": HEADER + note + yaml.safe_dump({"groups": [{"name": "scenario-v2-allinone-metrics", "interval": "5s", "rules": prom}]},
+                                                    allow_unicode=True, sort_keys=False),
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="compare with committed files; write nothing")
+    args = parser.parse_args(argv)
+    allowlist = yaml.safe_load((ROOT / "aiops/policy/allowlist.yml").read_text())
+    rendered = render(profile_from_repo(), allowlist)
+    stale = [k for k, text in rendered.items() if not OUTPUTS[k].exists() or OUTPUTS[k].read_text() != text]
+    if args.check:
+        for k in stale:
+            print("STALE: " + str(OUTPUTS[k].relative_to(ROOT)))
+        return 1 if stale else 0
+    for k, text in rendered.items():
+        OUTPUTS[k].parent.mkdir(parents=True, exist_ok=True)
+        OUTPUTS[k].write_text(text)
+    print("written: " + ", ".join(str(p.relative_to(ROOT)) for p in OUTPUTS.values()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

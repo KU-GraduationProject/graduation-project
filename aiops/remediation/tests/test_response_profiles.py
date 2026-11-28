@@ -51,6 +51,20 @@ class ResponseProfileTests(unittest.TestCase):
             for safe in ("NONE", "NOTIFY"):
                 responses.validate_response(alert(name, identity), analysis(safe, identity["target"]))
 
+    def test_container_db_read_surge_allows_db_container_actions_only(self):
+        # All-in-one compose runs PostgreSQL as the leafy-db container: the alert target
+        # itself can be isolated or have sessions killed (still approval-gated).
+        db = {**IDENTITY, "service": "db", "runtime": "container", "target": "leafy-db"}
+        for action in ("NONE", "NOTIFY", "ISOLATE", "KILL_SESSIONS"):
+            responses.validate_response(alert("V2DBReadSurge", db), analysis(action, db["target"]))
+        with self.assertRaises(ValueError):
+            responses.validate_response(alert("V2DBReadSurge", db), analysis("RESTART", db["target"]))
+        with self.assertRaises(ValueError):
+            responses.validate_response(alert("V2DBReadSurge", db), analysis("ISOLATE", "leafy-backend"))
+        for runtime in ("unknown", ""):
+            with self.subTest(runtime=runtime), self.assertRaises(ValueError):
+                responses.validate_response(alert("V2DBReadSurge", {**db, "runtime": runtime}), analysis("NOTIFY", db["target"]))
+
     def test_cross_service_runtime_target_and_missing_fingerprint_refused(self):
         for changes in ({"service": "db"}, {"runtime": "host"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -100,13 +114,14 @@ class ResponseEndpointTests(PolicyEndpointBase):
         self.assertEqual(self.docker_calls(), 0)
 
     def test_normal_backup_can_be_notified_without_record(self):
-        db = {**IDENTITY, "service": "db", "runtime": "host", "target": "fixture-pg"}
-        for action in ("NONE", "NOTIFY"):
-            body = {"alert": alert("V2DBReadSurge", db), "analysis": analysis(action, db["target"])}
-            r = self.post_action(json.dumps(body).encode())
-            self.assertEqual(r.status_code, 200, r.text)
-            self.assertEqual(r.json()["status"], "notified")
-            self.assertNotIn("remediation_id", r.json())
+        for db in ({**IDENTITY, "service": "db", "runtime": "host", "target": "fixture-pg"},
+                   {**IDENTITY, "service": "db", "runtime": "container", "target": "leafy-db"}):
+            for action in ("NONE", "NOTIFY"):
+                body = {"alert": alert("V2DBReadSurge", db), "analysis": analysis(action, db["target"])}
+                r = self.post_action(json.dumps(body).encode())
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["status"], "notified")
+                self.assertNotIn("remediation_id", r.json())
         self.assertEqual(self.docker_calls(), 0)
 
     def test_multistep_plan_cannot_smuggle_unrelated_action(self):

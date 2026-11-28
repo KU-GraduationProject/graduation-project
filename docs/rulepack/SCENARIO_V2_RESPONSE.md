@@ -119,3 +119,18 @@ PYTHONPATH=scenarios python -m unittest discover -s scenarios/v2/tests -v
 - scenarios/v2: 181개 중 1 skip, 실패 없음(비공개 heldout 폴더가 없는 저장소 기본 상태).
 - git diff --check PASS. trail check: 충돌 없음; 음성 테스트에 나타나는 차단 대상 조치 문자열을 1건 참고 경고로 표시했으며 해당 테스트는 실행 0회를 검증한다.
 - 실제 서비스 배포·룰 발화·LLM 호출·Slack 승인·DB/Docker 조치는 수행하지 않았다.
+
+## 올인원(단일 장비) 모드
+
+기본 `docker-compose.yml`(한 장비에 Leafy+AIOps)용 룰은 `tools/rulepack/generate_v2_allinone.py`가 만든다
+(`--check`로 재현성 검사). 분리 모드(`prepare_release.py`)의 계약·출력·운영 경로 쓰기 금지 가드는 바꾸지 않는다.
+
+- 대상은 compose가 고정한 `leafy-frontend/backend/minio/db`만 허용한다. 다른 이름·placeholder·임계값 변경은 거부한다.
+- 로그는 실제 stream 라벨 `service`·`container_name`·`runtime="container"`에만 건다(올인원 Loki의 `source`는 stdout/stderr).
+  네트워크는 zeek 관측기 `observer="network-observer"`, `observer_instance=null`, `src_container="leafy-backend"`만 센다.
+- 경보 라벨은 site=`allinone`, source=`allinone-compose` 고정값과 service/runtime/target이다.
+- Loki는 `monitoring/loki/rules-allinone`을 마운트한다. 기존 `monitoring/loki/rules`의 원본은 M2~M5 생성기와 Pipeline rulegen의
+  고정 입력이라 그대로 두고, 올인원 룰이 대체하는 VulnerabilityScanningDetected·PathTraversalAttempt·UnauthorizedDBAccess만 뺀 사본을 쓴다.
+- 반출 2종은 기존 UnauthorizedDataTransfer/Early(같은 allowlist)가 같은 사건을 잡으므로 V2 반출 룰은 만들지 않는다.
+- 컨테이너 DB의 V2DBReadSurge는 대상 `leafy-db`에 한해 ISOLATE·KILL_SESSIONS 제안을 허용한다(정책 엔진·Slack 승인 필수).
+  호스트 DB는 계속 NONE/NOTIFY만 허용한다.

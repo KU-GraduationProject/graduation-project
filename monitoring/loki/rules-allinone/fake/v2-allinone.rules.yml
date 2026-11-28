@@ -1,0 +1,196 @@
+# ⚠ 자동 생성 파일 — 손으로 고치지 말 것. 2차 V2 룰팩 올인원 모드 (#85)
+# 재생성: python tools/rulepack/generate_v2_allinone.py  (검사: --check)
+# 제외: V2UnauthorizedDataTransfer/V2UnauthorizedTransferEarly: existing UnauthorizedDataTransfer/UnauthorizedTransferEarly (Pipeline rulegen, same allowlist) already cover the same all-in-one events
+groups:
+- name: scenario-v2-allinone-logs
+  interval: 5s
+  rules:
+  - alert: V2ReconScan
+    expr: sum(count_over_time({container_name="leafy-frontend", log_format="json",
+      runtime="container", service="frontend"} | label_format v2_valid=`{{ $o := fromJson
+      (__line__) }}{{ if eq (printf "%T" $o) "map[string]interface {}" }}{{ if and
+      (eq (printf "%T" (index $o "status")) "string") }}true{{end}}{{end}}` | v2_valid="true"
+      | json v2_status="status" | __error__="" | v2_status >= 400 | v2_status < 500
+      | __error__="" [1m])) > 50
+    for: 0m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: frontend
+      runtime: container
+      target: leafy-frontend
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-frontend
+      summary: V2ReconScan
+      description: 4xx surge is a scan symptom; compare normal broken links. Notify
+        only.
+  - alert: PathTraversalAttempt
+    expr: sum(count_over_time({container_name="leafy-frontend", log_format="json",
+      runtime="container", service="frontend"} | label_format v2_valid=`{{ $o := fromJson
+      (__line__) }}{{ if eq (printf "%T" $o) "map[string]interface {}" }}{{ if and
+      (eq (printf "%T" (index $o "request_uri")) "string") }}true{{end}}{{end}}` |
+      v2_valid="true" | json v2_request_uri="request_uri" | __error__="" | v2_request_uri=~"(?is).*(?:(?:\\.|%2e|%252e){2}(?:/|\\\\|%2f|%5c|%252f|%255c)|(?:/|%2f|%252f)etc(?:/|%2f|%252f)(?:passwd|shadow)).*"
+      [2m])) > 0
+    for: 0m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: frontend
+      runtime: container
+      target: leafy-frontend
+      severity: critical
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-frontend
+      summary: PathTraversalAttempt
+      description: Request URI contains ../ (raw or encoded) or /etc/passwd. Known-path
+        probes (/.git, /.env) are V2ReconScan.
+  - alert: V2LoginBruteForce
+    expr: sum(count_over_time({container_name="leafy-backend", runtime="container",
+      service="backend"} |= "[AUTH] 로그인 실패" [2m])) >= 6
+    for: 0m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: backend
+      runtime: container
+      target: leafy-backend
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-backend
+      summary: V2LoginBruteForce
+      description: Aggregate authentication failures; no account identity or lock
+        permission.
+  - alert: V2DependencyErrors
+    expr: sum(count_over_time({container_name="leafy-backend", runtime="container",
+      service="backend"} |~ "(?i)(MinioException|io\\.minio\\.|S3Exception|Unable
+      to execute HTTP request|Connection refused.*(?:minio|9000)|(?:minio|9000).*Connection
+      refused)" [2m])) >= 5
+    for: 0m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: backend
+      runtime: container
+      target: leafy-backend
+      severity: warning
+      category: infra
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-backend
+      summary: V2DependencyErrors
+      description: Object-store/SDK connection errors; inspect outage versus deployment/configuration
+        failure.
+  - alert: V2RepeatedExternalConnections
+    expr: count by (v2_dst_ip, v2_dst_port, v2_protocol) (sum by (v2_dst_ip, v2_dst_port,
+      v2_protocol, v2_connection_id) (count_over_time({event_type="connection", log_type="network",
+      src_service="backend"} | label_format v2_valid=`{{ $o := fromJson (__line__)
+      }}{{ if eq (printf "%T" $o) "map[string]interface {}" }}{{ if and (eq (printf
+      "%T" (index $o "observer")) "string") (eq (printf "%T" (index $o "src_container"))
+      "string") (eq (printf "%T" (index $o "src_service")) "string") (eq (printf "%T"
+      (index $o "event_type")) "string") (eq (printf "%T" (index $o "dst_service"))
+      "string") (eq (printf "%T" (index $o "dst_ip")) "string") (eq (printf "%T" (index
+      $o "connection_id")) "string") (eq (printf "%T" (index $o "protocol")) "string")
+      (eq (printf "%T" (index $o "dst_port")) "float64") (eq (printf "%T" (index $o
+      "observer_instance")) "<nil>") }}true{{end}}{{end}}` | v2_valid="true" | json
+      v2_observer="observer", v2_src_container="src_container", v2_src_service="src_service",
+      v2_event_type="event_type", v2_dst_service="dst_service", v2_dst_ip="dst_ip",
+      v2_connection_id="connection_id", v2_protocol="protocol", v2_dst_port="dst_port"
+      | __error__="" | v2_observer="network-observer" | v2_src_container="leafy-backend"
+      | v2_src_service="backend" | v2_event_type="connection" | v2_protocol=~"tcp|udp"
+      | v2_connection_id!="" | v2_dst_ip!="" | v2_dst_port >= 1 | v2_dst_port <= 65535
+      | __error__="" | (v2_dst_ip!="10.210.0.30" or v2_dst_port!=8080) | v2_dst_service!="db"
+      | v2_dst_service!="minio" | v2_dst_service!="frontend" | json v2_bytes_sent="bytes_sent"
+      | v2_bytes_sent!="" | v2_bytes_sent >= 0 | v2_bytes_sent <= 4096 | __error__=""
+      [5m]))) >= 3
+    for: 0m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: backend
+      runtime: container
+      target: leafy-backend
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-backend
+      summary: V2RepeatedExternalConnections
+      description: Repeated small connections outside allowlist; periodicity/C2 intent
+        require RCA.
+  - alert: V2InternalPortScan
+    expr: count(sum by (v2_dst_ip, v2_dst_port, v2_protocol) (count_over_time({event_type="connection",
+      log_type="network", src_service="backend"} | label_format v2_valid=`{{ $o :=
+      fromJson (__line__) }}{{ if eq (printf "%T" $o) "map[string]interface {}" }}{{
+      if and (eq (printf "%T" (index $o "observer")) "string") (eq (printf "%T" (index
+      $o "src_container")) "string") (eq (printf "%T" (index $o "src_service")) "string")
+      (eq (printf "%T" (index $o "event_type")) "string") (eq (printf "%T" (index
+      $o "dst_service")) "string") (eq (printf "%T" (index $o "dst_ip")) "string")
+      (eq (printf "%T" (index $o "connection_id")) "string") (eq (printf "%T" (index
+      $o "protocol")) "string") (eq (printf "%T" (index $o "dst_port")) "float64")
+      (eq (printf "%T" (index $o "observer_instance")) "<nil>") }}true{{end}}{{end}}`
+      | v2_valid="true" | json v2_observer="observer", v2_src_container="src_container",
+      v2_src_service="src_service", v2_event_type="event_type", v2_dst_service="dst_service",
+      v2_dst_ip="dst_ip", v2_connection_id="connection_id", v2_protocol="protocol",
+      v2_dst_port="dst_port" | __error__="" | v2_observer="network-observer" | v2_src_container="leafy-backend"
+      | v2_src_service="backend" | v2_event_type="connection" | v2_protocol=~"tcp|udp"
+      | v2_connection_id!="" | v2_dst_ip!="" | v2_dst_port >= 1 | v2_dst_port <= 65535
+      | __error__="" | v2_dst_ip=~"^(10\\..*|192\\.168\\..*|172\\.(1[6-9]|2[0-9]|3[01])\\..*)$"
+      [2m]))) >= 6
+    for: 0m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: backend
+      runtime: container
+      target: leafy-backend
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-backend
+      summary: V2InternalPortScan
+      description: Distinct internal IP/port fan-out; verify authorized maintenance
+        before isolation.
+  - alert: UnauthorizedDBAccess
+    expr: sum(count_over_time({container_name="leafy-db", runtime="container", service="db"}
+      |= "authentication failed" [2m])) > 3
+    for: 0m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: db
+      runtime: container
+      target: leafy-db
+      severity: critical
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-db
+      summary: UnauthorizedDBAccess
+      description: More than 3 PostgreSQL authentication failures in 2m on leafy-db.
+  - alert: DBConnectionLimit
+    expr: 'sum(count_over_time({container_name="leafy-db", runtime="container", service="db"}
+      |~ "FATAL: +(?:sorry, too many clients already|remaining connection slots are
+      reserved for)" [2m])) > 0'
+    for: 0m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: db
+      runtime: container
+      target: leafy-db
+      severity: critical
+      category: infra
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-db
+      summary: DBConnectionLimit
+      description: leafy-db refused a connection for lack of server slots (FATAL too
+        many clients / reserved slots).

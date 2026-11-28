@@ -325,7 +325,8 @@ services:
       - "3100:3100"
     volumes:
       - ./monitoring/loki/loki-config.yml:/etc/loki/local-config.yaml
-      - ./monitoring/loki/rules:/loki/rules   # ← 이거 추가
+      # 올인원 룰셋: 기존 룰(대체된 것 제외) + 2차 V2 올인원 룰. tools/rulepack/generate_v2_allinone.py 가 생성한다
+      - ./monitoring/loki/rules-allinone:/loki/rules
       - loki_data:/loki
     command: -config.file=/etc/loki/local-config.yaml -target=all
     networks:

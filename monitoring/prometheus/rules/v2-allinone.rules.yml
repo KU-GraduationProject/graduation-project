@@ -1,0 +1,105 @@
+# ⚠ 자동 생성 파일 — 손으로 고치지 말 것. 2차 V2 룰팩 올인원 모드 (#85)
+# 재생성: python tools/rulepack/generate_v2_allinone.py  (검사: --check)
+# 제외: V2UnauthorizedDataTransfer/V2UnauthorizedTransferEarly: existing UnauthorizedDataTransfer/UnauthorizedTransferEarly (Pipeline rulegen, same allowlist) already cover the same all-in-one events
+groups:
+- name: scenario-v2-allinone-metrics
+  interval: 5s
+  rules:
+  - alert: V2DBReadSurge
+    expr: sum(rate(pg_stat_database_tup_returned{datname="leafy", instance="postgres-exporter:9187",
+      job="postgres-exporter"}[2m])) > 10000
+    for: 30s
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: db
+      runtime: container
+      target: leafy-db
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-db
+      summary: V2DBReadSurge
+      description: Database rows visited per second, not rows exfiltrated. Backup
+        can also match.
+  - alert: CpuSaturationWithoutTraffic
+    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total"}[30s])
+      * on(id) group_left(name) container_name_info{name="leafy-frontend"}) > 0.5)
+      and on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
+      offset 2m)) + 1)
+    for: 2m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: frontend
+      runtime: container
+      target: leafy-frontend
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-frontend
+      summary: CpuSaturationWithoutTraffic
+      description: Container CPU >0.5 core for 2m while nginx request rate did not
+        increase (process-driven load suspect).
+  - alert: CpuSaturationWithoutTraffic
+    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total"}[30s])
+      * on(id) group_left(name) container_name_info{name="leafy-backend"}) > 0.5)
+      and on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
+      offset 2m)) + 1)
+    for: 2m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: backend
+      runtime: container
+      target: leafy-backend
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-backend
+      summary: CpuSaturationWithoutTraffic
+      description: Container CPU >0.5 core for 2m while nginx request rate did not
+        increase (process-driven load suspect).
+  - alert: CpuSaturationWithoutTraffic
+    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total"}[30s])
+      * on(id) group_left(name) container_name_info{name="leafy-minio"}) > 0.5) and
+      on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
+      offset 2m)) + 1)
+    for: 2m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: minio
+      runtime: container
+      target: leafy-minio
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-minio
+      summary: CpuSaturationWithoutTraffic
+      description: Container CPU >0.5 core for 2m while nginx request rate did not
+        increase (process-driven load suspect).
+  - alert: CpuSaturationWithoutTraffic
+    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total"}[30s])
+      * on(id) group_left(name) container_name_info{name="leafy-db"}) > 0.5) and on()
+      (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
+      offset 2m)) + 1)
+    for: 2m
+    labels:
+      site: allinone
+      source: allinone-compose
+      service: db
+      runtime: container
+      target: leafy-db
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-db
+      summary: CpuSaturationWithoutTraffic
+      description: Container CPU >0.5 core for 2m while nginx request rate did not
+        increase (process-driven load suspect).

@@ -28,9 +28,17 @@ PROFILES = {
 }
 
 
+# All-in-one compose: PostgreSQL is the leafy-db container, so the alert target itself
+# is an existing ISOLATE/KILL_SESSIONS target. Host PostgreSQL stays notification-only.
+RUNTIME_PROFILES = {
+    ("V2DBReadSurge", "container"): ResponseProfile("db", "container", ("ISOLATE", "KILL_SESSIONS"), "Container DB read surge; backup can match, approval required."),
+}
+
+
 def profile_for(alert):
     """Names identify signals, never scenario IDs or ground truth."""
-    return PROFILES.get(alert.get("labels", {}).get("alertname"))
+    labels = alert.get("labels", {})
+    return RUNTIME_PROFILES.get((labels.get("alertname"), labels.get("runtime"))) or PROFILES.get(labels.get("alertname"))
 
 
 def validate_response(alert, analysis):

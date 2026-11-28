@@ -1,0 +1,104 @@
+# ⚠ 자동 생성 파일 — 손으로 고치지 말 것. 2차 V2 룰팩 올인원 모드 (#85)
+# 재생성: python tools/rulepack/generate_v2_allinone.py  (검사: --check)
+# 원본: monitoring/loki/rules/fake/security-rules.yml
+# 원본: monitoring/loki/rules/fake/network-allowlist.yml
+# 대체되어 뺌: VulnerabilityScanningDetected -> V2ReconScan (same 4xx >50/1m, scoped to leafy-frontend)
+# 대체되어 뺌: PathTraversalAttempt -> PathTraversalAttempt (all-in-one: real traversal only; /.git /.env probes -> V2ReconScan)
+# 대체되어 뺌: UnauthorizedDBAccess -> UnauthorizedDBAccess (all-in-one: scoped to leafy-db)
+groups:
+- name: security-log-alerts
+  rules:
+  - alert: SecretDumpAttempt
+    expr: "sum by (site, target) (count_over_time(\n  {service=\"backend\"} |= \"\
+      printenv\" |= \"[ATTACK]\" [2m]\n)) > 0\n"
+    for: 0m
+    labels:
+      severity: critical
+      category: security
+    annotations:
+      summary: 컨테이너 내부 환경변수 덤프 시도 탐지
+      container: leafy-backend
+  - alert: SQLInjectionAttempt
+    expr: "sum by (site, target) (count_over_time(\n  {service=\"frontend\"} |~ \"\
+      (?i)(union.{0,3}select|or.{0,3}1=1|drop.{0,3}table|sleep\\\\(|extractvalue|information_schema|admin'--|and.{0,3}1=1)\"\
+      \ [2m]\n)) > 5\n"
+    for: 0m
+    labels:
+      severity: warning
+      category: security
+    annotations:
+      summary: SQL Injection 시도 패턴 탐지
+      container: leafy-frontend
+  - alert: HighNginxErrorRate
+    expr: "sum by (site, target) (count_over_time(\n  {service=\"frontend\", log_format=\"\
+      json\"} | json | status >= 500 [1m]\n)) > 10\n"
+    for: 0m
+    labels:
+      severity: warning
+      category: infra
+    annotations:
+      summary: Nginx 5xx 에러 급증 (서비스 장애 신호)
+      container: leafy-frontend
+  - alert: SuspiciousProcessExecution
+    expr: "sum by (site, target) (count_over_time(\n  {service=~\"backend|frontend\"\
+      }\n  |~ \"(?i)(wget http|wget -|curl http[^s]|curl -o |nc -|netcat|/bin/bash\
+      \ -i|/bin/sh -i)\" [2m]\n)) > 0\n"
+    for: 0m
+    labels:
+      severity: critical
+      category: security
+    annotations:
+      summary: 컨테이너 내 비정상 프로세스 실행 탐지 (침해 후 공격자 행위)
+      container: leafy-backend
+  - alert: SuspiciousProcessExec
+    expr: "sum by (site, target) (count_over_time(\n  {service=\"backend\"} |~ \"\
+      suspicious_outbound\" [2m]\n)) > 0\n"
+    for: 0m
+    labels:
+      severity: critical
+      category: security
+    annotations:
+      summary: 컨테이너 내부 의심 프로세스 실행 탐지 (C2 연결 시도)
+      container: leafy-backend
+  - alert: ContainerEscapeAttempt
+    expr: "sum by (site, target) (count_over_time(\n  {service=\"backend\"} |~ \"\
+      container_escape_attempt\" [2m]\n)) > 0\n"
+    for: 0m
+    labels:
+      severity: critical
+      category: security
+    annotations:
+      summary: 컨테이너 탈출 시도 탐지 (host_fs/docker.sock 접근)
+      container: leafy-backend
+- name: network-allowlist-alerts
+  rules:
+  - alert: UnauthorizedDataTransfer
+    expr: "sum by (dst_ip, dst_port) (\n  sum_over_time(\n    {log_type=\"network\"\
+      , event_type=\"connection\", src_service=\"backend\", dst_service!~\"db|minio|frontend\"\
+      } | json | __error__=\"\" | (dst_ip!=\"10.210.0.30\" or dst_port!=8080) | bytes_sent!=\"\
+      \" | unwrap bytes_sent [5m]\n  )\n) > 1048576"
+    for: 0m
+    labels:
+      severity: critical
+      category: security
+      detection: cumulative
+    annotations:
+      container: leafy-backend
+      summary: 비인가 목적지로의 대용량 데이터 전송 탐지
+      description: backend 가 Allowlist 에 없는 목적지로 임계 초과 전송 (dst {{ $labels.dst_ip }}:{{
+        $labels.dst_port }}, 누적 {{ $value }} bytes)
+  - alert: UnauthorizedTransferEarly
+    expr: "sum by (dst_ip, dst_port) (\n  count_over_time(\n    {log_type=\"network\"\
+      , event_type=\"connection_threshold\", src_service=\"backend\", dst_service!~\"\
+      db|minio|frontend\"} | json | __error__=\"\" | (dst_ip!=\"10.210.0.30\" or dst_port!=8080)\
+      \ [5m]\n  )\n) > 0"
+    for: 0m
+    labels:
+      severity: critical
+      category: security
+      detection: early
+    annotations:
+      container: leafy-backend
+      summary: 비인가 목적지로의 전송 중 조기 탐지 (연결 종료 전)
+      description: backend 의 단일 연결이 Allowlist 에 없는 목적지로 바이트 임계값을 초과함 (dst {{ $labels.dst_ip
+        }}:{{ $labels.dst_port }})
