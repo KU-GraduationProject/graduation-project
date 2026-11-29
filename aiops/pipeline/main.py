@@ -39,6 +39,8 @@ from config import settings
 
 
 logging.basicConfig(level=logging.INFO)
+# HTTPX's INFO request summaries include complete URLs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # ─── 중복 Alert 필터 ────────────────────────────────────
@@ -1057,10 +1059,12 @@ async def forward_to_remediation(alert: Alert, result: LLMAnalysisResult,
                 return {**status, "handoff_status": "approval_pending", "remediation_dispatched": True,
                         "remediation_id": answer["remediation_id"], "execution_attempted": False,
                         "approval_notification_dispatched": (answer.get("dispatch") or {}).get("sent") is True}
-            except (httpx.HTTPError, ValueError, TypeError):
-                # Delivery may have succeeded. Do not submit a different operation
-                # or fabricate a new incident: a redelivery reuses the stored plan.
-                return {**status, "handoff_status": "approval_proposal_unconfirmed"}
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error:
+                    status["proposal_rejected_status"] = exc.response.status_code
+                else:
+                    # The proposal may have reached the Controller. Redelivery reuses the stored plan.
+                    return {**status, "handoff_status": "approval_proposal_unconfirmed"}
 
     if not settings.remediation_notification_enabled:
         return {**status, "handoff_status": "manual_review_required"}
