@@ -31,8 +31,8 @@ _MODULES = {
     "f2_c_db_pool_exhaustion": "v2.f2c_db_pool_exhaustion",
     "f3_a_bad_image_deploy": "v2.f3a_bad_image_deploy",
 }
-# 2차 A군: main(**kw) 가 주입→대기→정리 전 생명주기를 맡고, 변형 파라미터는 inject 인자 이름으로 넘긴다.
-_BATCH2 = {r["id"]: r["module"] for r in SCENARIO_REGISTRY_V2 if r.get("batch") == 4}
+# 2차 A군·B군: main(**kw) 가 주입→대기→정리 전 생명주기를 맡고, 변형 파라미터는 inject 인자 이름으로 넘긴다.
+_BATCH2 = {r["id"]: r["module"] for r in SCENARIO_REGISTRY_V2 if r.get("batch") in (4, 5)}
 _MODULES.update(_BATCH2)
 
 
