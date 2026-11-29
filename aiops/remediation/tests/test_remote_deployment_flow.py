@@ -86,6 +86,40 @@ class RemoteDeploymentFlowTests(unittest.TestCase):
         self.assertEqual(self.propose(indent=1).json()["remediation_id"], rid)
         self.assertEqual(len(self.fixture.fake.calls), count)
 
+    def test_recreate_dependency_failure_reports_failed_composite_with_new_backend_identity(self):
+        target = self.fixture.identity["target"]
+        settings = self.agent_config.model_dump()
+        settings["dependencies"] = {target: [{
+            "name": "fixture-capture", "image_id": fixture.CURRENT, "labels": {
+                "com.docker.compose.service": "capture", "com.docker.compose.project": "fixture-observer"},
+            "on_restart": "verify", "on_recreate": "recreate", "shares_parent_network": True,
+        }]}
+        self.service.config = AgentConfig.model_validate(settings)
+        rid = self.propose().json()["remediation_id"]
+
+        def process(client, rules, before, action, parent_id, expiry, *, on_result, **kwargs):
+            self.assertEqual((action, parent_id), ("RECREATE", fixture.NEW))
+            self.assertEqual(self.ledger.get(rid, target)["execution"]["after"]["container_id"], fixture.NEW)
+            on_result({"name": rules[0].name, "status": "BLOCKED", "detail": "fixture_namespace_unavailable"})
+
+        with patch("agent.service.capture_dependencies", return_value=[]) as capture, \
+                patch("agent.service.apply_dependencies", side_effect=process) as apply:
+            approved = self.approve("RECREATE", rid)
+        self.assertEqual(approved.json()["record_state"], "FAILED", approved.text)
+        self.assertEqual(capture.call_args.args[2], fixture.OLD)
+        apply.assert_called_once()
+        record = self.main.record_store.get(rid)
+        dependency = record.evidence["targets"][target]["dependency_recovery"]
+        self.assertEqual(dependency["results"][0]["detail"], "fixture_namespace_unavailable")
+        self.assertEqual(dependency["status"], "FAILED")
+        self.assertEqual(record.results[0]["after"]["container_id"], fixture.NEW)
+        self.assertTrue(record.results[0]["after"]["requires_rebinding"])
+        self.assertEqual(record.results[0]["after"]["remote"]["execution"]["status"], "SUCCESS")
+        self.assertIsNone(record.service_recovered_at)
+        # Old runtime IDs cannot authorize a fresh deployment after replacement.
+        with self.assertRaisesRegex(Exception, "runtime_identity_or_privilege_mismatch"):
+            self.service.target_snapshot(target)
+
     def test_response_loss_queries_agent_ledger_without_resending_deployment(self):
         rid = self.propose().json()["remediation_id"]
         request = self.agent.request

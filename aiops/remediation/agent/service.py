@@ -1,4 +1,5 @@
 """Execution boundary. Auth is checked by API; authorization is checked here too."""
+from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import logging
@@ -8,6 +9,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from agent.contract import Authorization, Command
+from agent.dependencies import apply_dependencies, capture_dependencies
 from executor import managed_registry
 from agent.ledger import Conflict
 import evidence as evidence_mod
@@ -153,7 +155,7 @@ class AgentService:
             path = os.getenv("AGENT_DEPLOYMENT_CONFIG_PATH")
             if not path:
                 raise Denied("agent_deployment_not_configured")
-            self._deployment_executor = DeploymentExecutor(config_path=path)
+            self._deployment_executor = DeploymentExecutor(config_path=path, durable_lease=True)
         return self._deployment_executor
 
     def authorize_deployment(self, request):
@@ -187,7 +189,7 @@ class AgentService:
 
     def execute_deployment(self, command):
         from executor.deployment import valid_plan_digest, deadline
-        self.authorize_deployment(command)
+        rule = self.authorize_deployment(command)
         now = time.time()
         if (command.authorization.kind != "manual"
                 or command.authorization.decision_id != command.remediation_id
@@ -215,6 +217,7 @@ class AgentService:
         record, claimed = self.ledger.claim(command)
         if not claimed:
             return record
+        dependency_client = None
         try:
             if self.mode != "live":
                 result = skipped(command.action_type, command.target, "AGENT_MODE=disabled")
@@ -222,7 +225,14 @@ class AgentService:
                 reason = native.validate_record(local_record)
                 if reason:
                     raise Denied(reason)
-                record["evidence"] = command.plan
+                record["evidence"] = dict(command.plan)
+                if command.action_type == "RECREATE" and self.config.dependencies.get(command.target):
+                    try:
+                        dependency_client = self.client_factory()
+                    except Exception:
+                        # Observer inspection can fail independently of the approved backend action.
+                        pass
+                    self._prepare_dependencies(record, rule.container_id, dependency_client)
                 self.ledger.save(record)  # Full immutable plan durable before any deployment mutation.
                 result = native.execute_record(local_record, command.target, command.approval.approved_by)
         except (Denied, ValueError) as exc:
@@ -230,12 +240,20 @@ class AgentService:
         except Exception:
             result = ExecutionResult(command.action_type, command.target, "UNKNOWN",
                                      detail="agent_deployment_result_unconfirmed_no_retry")
-        record.update(execution=result.as_dict(), state=result.status,
-                      verified_at=time.time() if result.ok else None)
-        if result.ok:
-            record["observation"] = "awaiting_new_container_binding"
-        self.ledger.save(record, release=result.ok or result.status in ("BLOCKED", "SKIPPED"))
-        return record
+        record.update(execution=result.as_dict(), verified_at=time.time() if result.ok else None)
+        try:
+            if result.ok:
+                record["observation"] = "awaiting_new_container_binding"
+            settled = self._finish_dependencies(
+                record, result, result.after.get("container_id"), dependency_client,
+                min(command.expires_at, deadline(approval["approval_expires_at"])))
+            record["state"] = result.status
+            self.ledger.save(record, release=settled and (result.ok or result.status in ("BLOCKED", "SKIPPED")))
+            return record
+        finally:
+            close = getattr(dependency_client, "close", None)
+            if close:
+                close()
 
     @staticmethod
     def _docker():
@@ -339,6 +357,60 @@ class AgentService:
     def executor(self, target, rule):
         return PinnedDockerExecutor(target, rule, self.client_factory())
 
+    def _prepare_dependencies(self, record, parent_id, client):
+        rules = self.config.dependencies[record["target"]]
+        progress = {"status": "PENDING", "parent_container_id": parent_id, "results": []}
+        try:
+            progress["before"] = capture_dependencies(client, rules, parent_id)
+        except Exception:
+            progress["before"] = None
+        record["evidence"]["dependency_recovery"] = progress
+
+    def _finish_dependencies(self, record, primary, parent_id, client, expires_at):
+        progress = record["evidence"].get("dependency_recovery")
+        if progress is None:
+            return True
+        if not primary.ok:
+            progress["status"] = "NOT_RUN"
+            return True
+        if primary.action == "RECREATE" and (not parent_id or parent_id == progress["parent_container_id"]):
+            progress.update(status="UNKNOWN", detail="dependency_new_backend_identity_unconfirmed")
+            return False
+        if progress["before"] is None:
+            progress.update(status="FAILED", detail="dependency_pre_action_snapshot_unavailable")
+            return True
+
+        def persist_result(item):
+            results = progress["results"]
+            evidence = deepcopy(item)
+            for index, entry in enumerate(results):
+                if entry["name"] == evidence["name"]:
+                    results[index] = evidence
+                    break
+            else:
+                results.append(evidence)
+            self.ledger.save(record)
+
+        progress["status"] = "EXECUTING"
+        self.ledger.save(record)  # Primary result and dependency intent are durable before observer writes.
+        rules = self.config.dependencies[record["target"]]
+        try:
+            apply_dependencies(
+                client, rules, progress["before"], primary.action, parent_id, expires_at,
+                primary_verified_at=record["verified_at"],
+                on_checkpoint=persist_result, on_result=persist_result)
+        except Exception:
+            progress.update(status="UNKNOWN", detail="dependency_recovery_interrupted")
+            return False
+        statuses = [entry["status"] for entry in progress["results"]]
+        if "UNKNOWN" in statuses:
+            progress["status"] = "UNKNOWN"
+        elif len(statuses) != len(rules) or any(status != "SUCCESS" for status in statuses):
+            progress["status"] = "FAILED"
+        else:
+            progress["status"] = "SUCCESS"
+        return progress["status"] != "UNKNOWN"
+
     def execute(self, command):
         rule = self.authorize(command)
         record, claimed = self.ledger.claim(command)
@@ -375,7 +447,9 @@ class AgentService:
                     if quota > 0 and quota / (period or 100000) <= executor.cpu_quota / executor.cpu_period:
                         raise Denied("throttle_would_not_reduce_cpu_limit")
                 snapshot["action_parameters"] = {"resource": "memory"} if command.resource == "memory" else {}
-                record["evidence"] = snapshot
+                record["evidence"] = dict(snapshot)
+                if command.action_type == "RESTART" and self.config.dependencies.get(command.target):
+                    self._prepare_dependencies(record, rule.container_id, executor.client)
                 if command.ttl_seconds:
                     record["deadline"] = time.time() + command.ttl_seconds
                 self.ledger.save(record)  # Durable evidence and deadline BEFORE mutation.
@@ -391,20 +465,23 @@ class AgentService:
             # SDK/transport failure could happen after a mutation. Never infer success/failure.
             result = ExecutionResult(command.action_type, command.target, "UNKNOWN",
                                      detail="execution_interrupted_inspect_before_manual_recovery")
+        try:
+            if command.action_type == "THROTTLE" and result.ok and result.after.get("resource") == "memory":
+                record["evidence"]["memory_throttle"] = result.after
+            record.update(execution=result.as_dict(), verified_at=time.time() if result.ok else None)
+            settled = self._finish_dependencies(
+                record, result, rule.container_id, executor.client if executor is not None else None,
+                command.expires_at)
+            record["state"] = result.status
+            # Unconfirmed effects retain the lease for an operator to reconcile.
+            release = not may_have_mutated or (command.action_type == "RESTART" and result.ok and settled)
+            self.ledger.save(record, release=release)
+            return record
         finally:
             if executor is not None:
                 close = getattr(executor.client, "close", None)
                 if close:
                     close()
-        if command.action_type == "THROTTLE" and result.ok and result.after.get("resource") == "memory":
-            record["evidence"]["memory_throttle"] = result.after
-        record["execution"] = result.as_dict()
-        record["state"] = result.status
-        record["verified_at"] = time.time() if result.ok else None
-        # A failed reversible mutation may have partially applied: keep the lease/evidence.
-        release = not may_have_mutated or (command.action_type == "RESTART" and result.ok)
-        self.ledger.save(record, release=release)
-        return record
 
     def recover(self, command, automatic=False):
         rule = self.authorize(command, recovery=True, automatic=automatic)
@@ -464,6 +541,10 @@ class AgentService:
                 if record[key] == "EXECUTING":
                     record[key] = "UNKNOWN"
                     changed = True
+            progress = record["evidence"].get("dependency_recovery")
+            if progress and progress["status"] in ("PENDING", "EXECUTING"):
+                progress.update(status="UNKNOWN", detail="dependency_recovery_interrupted")
+                changed = True
             if changed:
                 self.ledger.save(record)
 

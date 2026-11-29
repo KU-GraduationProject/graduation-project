@@ -73,6 +73,30 @@ class Notifier:
                 "text": {"type": "plain_text", "text": "복구 승인"},
                 "action_id": "approve_recovery", "value": value}]}]})
 
+    async def send_lease_release_request(self, approval):
+        snapshot = json.dumps(approval["snapshot"], ensure_ascii=False, indent=2)
+        if len(snapshot) > 2300:
+            snapshot = snapshot[:2300] + "\n… 전체 상태는 Controller preview에서 확인"
+        summary = (
+            f"Agent lease 해소 승인\nAgent: {approval['agent_id']} / 대상: {approval['target']}\n"
+            f"조치 ID: {approval['remediation_id']} / 컨테이너 ID: {approval['snapshot']['container_id']}\n"
+            f"실행: {approval['execution_state']} / 복구: {approval['recovery_state']}\n"
+            f"스냅샷 해시: {approval['snapshot_digest']}\n사유: {approval['reason']}\n"
+            "승인하면 대상의 새 조치를 허용합니다. Docker 리소스 복구는 별도 작업입니다."
+        )
+        return await self._send_slack("lease_release", {"text": "Agent lease 해소 승인 요청", "blocks": [
+            {"type": "section", "text": {"type": "plain_text", "text": summary, "emoji": False}},
+            {"type": "section", "text": {"type": "plain_text", "text": snapshot, "emoji": False}},
+            {"type": "actions", "elements": [{"type": "button",
+                "text": {"type": "plain_text", "text": "Lease 해소 승인"},
+                "action_id": "approve_lease_release", "value": approval["approval_id"],
+                "confirm": {
+                    "title": {"type": "plain_text", "text": "Lease 해소"},
+                    "text": {"type": "plain_text", "text": "표시된 대상 상태를 확인하고 승인합니다."},
+                    "confirm": {"type": "plain_text", "text": "승인"},
+                    "deny": {"type": "plain_text", "text": "취소"},
+                }}]}]})
+
     def _extract_analysis(self, alert: dict, analysis: dict) -> dict:
         confidence = analysis.get("confidence", 0.0)
         try:

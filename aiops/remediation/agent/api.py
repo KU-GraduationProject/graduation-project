@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import logging
 import os
 from pathlib import Path
+import sqlite3
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import ValidationError
@@ -11,7 +12,8 @@ from starlette.concurrency import run_in_threadpool
 import yaml
 
 from agent.contract import AgentConfig, Command, DeploymentCommand, DeploymentPlanRequest, ManagedCommand, ManagedPlanRequest
-from agent.ledger import Conflict, Ledger
+from agent.lease import LeaseReleaseCommand, preview_lease, release_lease
+from agent.ledger import Conflict, Ledger, LeaseApprovalExpired
 from agent.service import AgentService, Denied
 from security.agent_auth import authenticate
 
@@ -130,6 +132,34 @@ def create_app(service=None, secret=None):
     @app.post("/v1/recoveries")
     async def recover(request: Request):
         return await dispatch(request, recovery=True)
+
+    @app.get("/v1/leases/{rid}/{target}")
+    async def lease_preview(rid: str, target: str, request: Request):
+        await authenticated_body(request)
+        try:
+            return await run_in_threadpool(preview_lease, service, rid, target)
+        except Denied as exc:
+            raise HTTPException(403, str(exc)) from None
+        except Conflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except sqlite3.Error:
+            raise HTTPException(503, "lease_state_unavailable") from None
+
+    @app.post("/v1/lease-releases")
+    async def lease_release(request: Request):
+        body = await authenticated_body(request)
+        try:
+            command = LeaseReleaseCommand.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "invalid_lease_approval") from None
+        try:
+            return await run_in_threadpool(release_lease, service, command)
+        except (Denied, LeaseApprovalExpired) as exc:
+            raise HTTPException(403, str(exc)) from None
+        except Conflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except sqlite3.Error:
+            raise HTTPException(503, "lease_state_unavailable") from None
 
     async def deployment_dispatch(request, planning=False):
         body = await authenticated_body(request)

@@ -1,7 +1,7 @@
 """Versioned, narrow wire contract; no arbitrary Docker options or recovery evidence."""
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class StrictModel(BaseModel):
@@ -54,12 +54,48 @@ class Target(ApprovedTarget):
     preserve_networks: list[str] = Field(default_factory=list)
 
 
+class Dependency(StrictModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+    image_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    labels: dict[str, str] = Field(min_length=2)
+    shares_parent_network: bool = False
+    on_restart: Literal["verify", "restart"]
+    on_recreate: Literal["recreate", "restart"]
+    verify_timeout_seconds: int = Field(default=30, ge=1, le=90)
+
+    @model_validator(mode="after")
+    def validate_dependency(self):
+        if any(not self.labels.get(key, "").strip() for key in
+               ("com.docker.compose.project", "com.docker.compose.service")):
+            raise ValueError("dependency requires exact Compose project and service labels")
+        expected = ("verify", "recreate") if self.shares_parent_network else ("restart", "restart")
+        if (self.on_restart, self.on_recreate) != expected:
+            raise ValueError("shared network dependencies verify on restart and recreate on ID change")
+        return self
+
+
 class AgentConfig(StrictModel):
     controller_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     agent_id: str = Field(default="unconfigured", pattern=r"^[A-Za-z0-9_-]{1,64}$")
     site: str = ""
     source: str = ""
     targets: dict[str, Target] = Field(default_factory=dict)
+    dependencies: dict[str, list[Dependency]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_dependency_targets(self):
+        names = {name.casefold() for name in self.targets}
+        for parent, dependencies in self.dependencies.items():
+            rule = self.targets.get(parent)
+            if (rule is None or rule.labels.get("com.docker.compose.service") != "backend"
+                    or not {"RESTART", "RECREATE"}.intersection(rule.actions)):
+                raise ValueError("dependencies require an allowlisted backend RESTART or RECREATE target")
+            for dependency in dependencies:
+                name = dependency.name.casefold()
+                if name in names:
+                    raise ValueError("dependency names must be unique and separate from direct targets")
+                names.add(name)
+        return self
 
 
 class DeploymentPlanRequest(StrictModel):

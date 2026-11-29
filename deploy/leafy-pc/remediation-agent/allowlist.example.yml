@@ -19,3 +19,26 @@ targets: {}
 #     preserve_networks: [mgmt-net]
 # Only backend/frontend/minio compose services are eligible. Each reversible
 # action also requires its recovery action in this allowlist.
+
+dependencies: {}
+# Optional observer follow-up after a verified backend action. Use the actual
+# container names, pinned image IDs and exact labels from local Docker inspect.
+# The key must match an enabled backend target above. List order is execution order.
+# dependencies:
+#   leafy-backend:
+#     - name: network-observer-zeek
+#       image_id: sha256:<actual observer image ID>
+#       labels:
+#         com.docker.compose.project: <actual observer project label>
+#         com.docker.compose.service: <actual Zeek service label>
+#       shares_parent_network: true
+#       on_restart: verify     # #97 owns restarts for the same backend ID
+#       on_recreate: recreate  # Agent binds the replacement to the verified new backend ID
+#       verify_timeout_seconds: 30
+#     - name: network-observer-enricher
+#       image_id: sha256:<actual enricher image ID>
+#       labels:
+#         com.docker.compose.project: <actual observer project label>
+#         com.docker.compose.service: <actual enricher service label>
+#       on_restart: restart
+#       on_recreate: restart

@@ -74,12 +74,82 @@ class SplitSetupTests(unittest.TestCase):
         self.assertEqual({b.identity.source for b in containers}, {agent.source})
         self.assertEqual(env["REMEDIATION_AGENT_URL"], URL)
         self.assertIn("ISOLATE", agent.targets["leafy-backend"].actions)
+        self.assertEqual(agent.dependencies, {})
         self.assertEqual(yaml.safe_load((self.dir / "aiops/leafy-telemetry.yml").read_text()),
                          [{"targets": ["100.64.0.2:9108"], "labels": {"site": SITE}}])
         telemetry = json.loads((self.dir / "leafy/telemetry-config.json").read_text())
         self.assertEqual(telemetry["targets"], {"backend": "leafy-backend", "frontend": "leafy-frontend",
                                                 "minio": "leafy-minio"})
         self.assertEqual(self.env(self.dir / "leafy/leafy.env")["LEAFY_SITE"], SITE)
+
+    def test_agent_dependency_flags_use_inspected_device_names_and_ids(self):
+        capture_name, enricher_name, backend_name = "device-capture", "device-enrich", "device-app"
+        self.rows[backend_name] = self.rows.pop("leafy-backend")
+        self.rows[backend_name]["Name"] = "/" + backend_name
+        self.rows[capture_name] = inspect_row("capture", 4)
+        self.rows[capture_name]["Name"] = "/" + capture_name
+        self.rows[capture_name]["HostConfig"]["NetworkMode"] = "container:" + self.rows[backend_name]["Id"]
+        self.rows[enricher_name] = inspect_row("enrich", 5)
+        self.rows[enricher_name]["Name"] = "/" + enricher_name
+        self.rows[enricher_name]["HostConfig"]["NetworkMode"] = "observer_net"
+        self.leafy("--container", "backend=" + backend_name,
+                   "--agent-dependency", capture_name + "=verify,recreate",
+                   "--agent-dependency", enricher_name + "=restart,restart")
+        agent = AgentConfig.model_validate(yaml.safe_load((self.dir / "agent/allowlist.yml").read_text()))
+        capture, enricher = agent.dependencies[backend_name]
+        self.assertEqual((capture.name, capture.image_id, capture.labels["com.docker.compose.service"],
+                          capture.on_restart, capture.on_recreate, capture.shares_parent_network),
+                         (capture_name, self.rows[capture_name]["Image"], "capture", "verify", "recreate", True))
+        self.assertEqual((enricher.name, enricher.on_restart, enricher.on_recreate, enricher.shares_parent_network),
+                         (enricher_name, "restart", "restart", False))
+        bundle = json.loads((self.dir / "leafy/aiops-bundle.json").read_text())
+        self.assertNotIn("dependencies", bundle)
+        self.aiops()
+        self.assertNotIn(capture_name, (self.dir / "aiops/remediation_targets.yml").read_text())
+
+    def test_agent_dependency_rejects_a_workload_or_the_wrong_namespace(self):
+        name = "other-capture"
+        self.rows[name] = inspect_row("capture", 4)
+        self.rows[name]["Name"] = "/" + name
+        self.rows[name]["HostConfig"]["NetworkMode"] = "container:wrong-backend"
+        for value in ("leafy-backend=restart,restart", name + "=verify,recreate"):
+            with self.subTest(value=value), self.assertRaises(setup.SetupError):
+                self.leafy("--agent-dependency", value)
+        self.assertFalse((self.dir / "agent/allowlist.yml").exists())
+
+    def test_casefold_name_collisions_do_not_overwrite_leafy_outputs(self):
+        written, _, _, _ = self.leafy()
+        before = {path: path.read_bytes() for path in written}
+        backend_alias = "LEAFY-Backend"
+        self.rows[backend_alias] = inspect_row("frontend", 2)
+        self.rows[backend_alias]["Name"] = "/" + backend_alias
+        for i, name in enumerate(("leafy-enrich", "LEAFY-Enrich"), start=4):
+            self.rows[name] = inspect_row("enrich", i)
+            self.rows[name]["Name"] = "/" + name
+
+        cases = [
+            ("--container", "frontend=" + backend_alias),
+            ("--agent-dependency", backend_alias + "=restart,restart"),
+            ("--agent-dependency", "leafy-enrich=restart,restart",
+             "--agent-dependency", "LEAFY-Enrich=restart,restart"),
+        ]
+        for options in cases:
+            with self.subTest(options=options), self.assertRaisesRegex(setup.SetupError, "이름 충돌"):
+                self.leafy("--force", *options)
+        self.assertEqual({path: path.read_bytes() for path in written}, before)
+
+    def test_casefold_direct_name_collision_does_not_overwrite_aiops_outputs(self):
+        self.leafy()
+        written, _ = self.aiops()
+        before = {path: path.read_bytes() for path in written}
+        bundle_path = self.dir / "leafy/aiops-bundle.json"
+        bundle = json.loads(bundle_path.read_text())
+        bundle["targets"][1]["name"] = bundle["targets"][0]["name"].upper()
+        bundle_path.write_text(json.dumps(bundle))
+
+        with self.assertRaisesRegex(setup.SetupError, "이름 충돌"):
+            self.aiops()
+        self.assertEqual({path: path.read_bytes() for path in written}, before)
 
     def test_host_postgres_binding_env_and_exporter_targets(self):
         self.leafy()
