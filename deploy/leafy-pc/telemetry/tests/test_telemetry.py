@@ -1,4 +1,5 @@
 import copy
+import http.client
 import importlib.util
 import json
 import os
@@ -14,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import exporter
 from exporter import (CPU, MEM, LIMIT, NET, LAST_SEEN, Collector, Config, ContractError, Docker,
                       inventory, line, parse_metrics, resources, started_time, fetch_cadvisor)
 from verify import continuity, verify
@@ -302,6 +304,63 @@ class ProducerTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join()
+
+
+class ServerTests(unittest.TestCase):
+    """One silent or slow client must never block Prometheus scrapes."""
+    def serve(self, collect):
+        server = exporter.build_server(('127.0.0.1', 0), collect)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        clients = []
+        def cleanup():
+            for client in clients:
+                client.close()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        self.addCleanup(cleanup)
+        return server.server_address, clients
+
+    def get(self, address, timeout=2):
+        conn = http.client.HTTPConnection(*address, timeout=timeout)
+        try:
+            conn.request('GET', '/metrics')
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_stalled_connection_does_not_block_scrape(self):
+        address, clients = self.serve(lambda: 'ok 1\n')
+        clients.append(socket.create_connection(address))  # connects, never sends a request
+        self.assertEqual(self.get(address), (200, b'ok 1\n'))
+
+    def test_concurrent_scrape_during_collection_gets_503_without_second_worker(self):
+        started, release, calls = threading.Event(), threading.Event(), []
+        def collect():
+            calls.append(1)
+            started.set()
+            release.wait(5)
+            return 'ok 1\n'
+        address, _ = self.serve(collect)
+        first = []
+        worker = threading.Thread(target=lambda: first.append(self.get(address, timeout=5)))
+        worker.start()
+        self.assertTrue(started.wait(2))
+        self.assertEqual(self.get(address)[0], 503)
+        release.set()
+        worker.join(5)
+        self.assertEqual(first, [(200, b'ok 1\n')])
+        self.assertEqual(len(calls), 1)
+
+    def test_stalled_connection_is_closed_after_request_timeout(self):
+        with patch.object(exporter, 'REQUEST_TIMEOUT', 0.3):
+            address, clients = self.serve(lambda: 'ok 1\n')
+        stalled = socket.create_connection(address)
+        clients.append(stalled)
+        stalled.settimeout(3)
+        self.assertEqual(stalled.recv(1), b'')
 
 
 class NativePromQLTests(unittest.TestCase):
