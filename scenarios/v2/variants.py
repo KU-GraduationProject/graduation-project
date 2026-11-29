@@ -142,6 +142,12 @@ VARIANT_SPECS: dict[str, dict[str, dict]] = {
         "sparse": {"strength": ("choice", ["weak", "medium", "strong"]),
                    "background": ("fixed", "normal_load")},
     },
+    # ---- 2차 B군 (튜닝용 형태 변형; docs/scenarios-v2/BATCH2_DEFERRED.md) ----
+    "s1_d_file_scrape": {
+        "steady": {"strength": ("choice", ["weak", "medium", "strong"]),
+                   "duration_seconds": ("int", 180, 420)},
+        "short-grab": {"strength": ("fixed", "strong"), "duration_seconds": ("int", 60, 120)},
+    },
 }
 
 
