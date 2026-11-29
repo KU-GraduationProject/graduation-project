@@ -8,7 +8,7 @@
 
 | 구간 | GC PC (관측 대상, Windows 11) | 전송 | JH PC (AIOps, Windows) | 근거 |
 |---|---|---|---|---|
-| 앱 로그 | Docker fluentd log driver (frontend/backend/minio) | GC → JH `:24224/tcp`, 인증 없음(Tailscale ACL만), `fluentd-async`, `fluentd-request-ack`, `mode: non-blocking`, `max-buffer-size: 4m` | Fluentd `@DOCKER` → concat → `@DOCKER_APP` → `leafy_docker_log` → Loki | [leafy-compose-logging.example.yml:12-28](../../deploy/leafy-pc/leafy-compose-logging.example.yml#L12-L28), [fluent.conf:55-119](../../leafy/fluentd/fluent.conf#L55-L119) |
+| 앱 로그 | Docker fluentd log driver (frontend/backend/minio) | GC → JH `:24224/tcp`, 인증 없음(Tailscale ACL만), `fluentd-async`, `fluentd-request-ack: false`(#104), `mode: non-blocking`, `max-buffer-size: 4m` | Fluentd `@DOCKER` → concat → `@DOCKER_APP` → `leafy_docker_log` → Loki | [leafy-compose-logging.example.yml:12-28](../../deploy/leafy-pc/leafy-compose-logging.example.yml#L12-L28), [fluent.conf:55-119](../../leafy/fluentd/fluent.conf#L55-L119) |
 | DB 로그 | Windows PostgreSQL 17 jsonlog → Windows Fluent Bit tail | GC → JH `:24225/tcp`, `shared_key`, `Require_Ack_Response On`, filesystem buffer 1G, `Retry_Limit no_limits` | Fluentd `@POSTGRES` → `leafy_postgres_log` (service=db, runtime=host) → Loki | [postgresql/fluent-bit.conf](../../deploy/leafy-pc/postgresql/fluent-bit.conf), [fluent.conf:127-151](../../leafy/fluentd/fluent.conf#L127-L151) |
 | Network | Zeek(backend netns) → Enricher → `network-events.jsonl` → Fluent Bit shipper | GC → JH `:24224/tcp`, tag `network.event`, filesystem buffer 512M | Fluentd `@DOCKER`의 `match network.event` → `@NETWORK` → Loki (`log_type=network`) | [network-observer/fluent-bit.conf](../../deploy/leafy-pc/network-observer/fluent-bit/fluent-bit.conf), [fluent.conf:59-62,159-192](../../leafy/fluentd/fluent.conf#L159-L192) |
 | 메트릭 | cAdvisor + GC Telemetry Collector (loopback listener) | **JH → GC pull** (승인된 private transport) | Prometheus `file_sd` (`targets/*.yml`, 커밋 안 함) | [prometheus.aiops.yml:35-47](../../monitoring/prometheus/prometheus.aiops.yml#L35-L47), [OI_02_03_04_TELEMETRY.md](../rulepack/OI_02_03_04_TELEMETRY.md) |
@@ -29,7 +29,7 @@ JH의 Loki(`127.0.0.1:3100`), Prometheus(`127.0.0.1:9090`), Alertmanager(`127.0.
 | 기존 품질 표식 | `log_format=json_invalid`, `log_parse_error`, `log_partial_incomplete`, `log_truncated` | `log_time_parse_error`, `log_truncated`, Fluent Bit 파싱 실패 시 `{"log": 원문}` + `log_format=text` | Enricher가 변환 실패 레코드를 skip(카운트만, 출력 없음) |
 | 크기 제한 | 240KB로 축소(`LeafyLogSize`) | 240KB 축소. **GC Fluent Bit `Skip_Long_Lines` 1MB 초과 줄은 GC에서 버려짐(JH에서 탐지 불가)** | GC Fluent Bit 1MB 초과 skip |
 | 유실 가시성 | Docker non-blocking 4m 버퍼 초과분은 GC에서 조용히 버려짐(JH 탐지 불가). Loki 4xx 거부는 `{log_type="fluentd_internal"}` 경고 | 동일 | 동일 |
-| 중복 가능성 | at-least-once(request-ack) | at-least-once(Require_Ack_Response) | at-least-once. 같은 `connection_id`라도 `connection`/`connection_threshold`는 다른 이벤트 |
+| 중복 가능성 | at-most-once(request-ack 끔, #104 — 연결 단절 순간 전송분 유실 가능) | at-least-once(Require_Ack_Response) | at-least-once. 같은 `connection_id`라도 `connection`/`connection_threshold`는 다른 이벤트 |
 
 근거: [filter_leafy_docker_log.rb:32-67](../../leafy/fluentd/plugins/filter_leafy_docker_log.rb#L32-L67), [filter_leafy_postgres_log.rb:25-50](../../leafy/fluentd/plugins/filter_leafy_postgres_log.rb#L25-L50), [leafy_log_size.rb](../../leafy/fluentd/plugins/leafy_log_size.rb), [prepare_release.py:183-195](../../tools/rulepack/prepare_release.py#L183-L195), [enricher/main.py:135-160](../../aiops/network-observer/enricher/main.py#L135-L160).
 
