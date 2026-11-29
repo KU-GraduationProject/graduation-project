@@ -61,6 +61,12 @@ python tools\split_setup\split_setup.py leafy --site gc-pc --aiops-ip <AIOps IP>
 
 **L4. 지표 collector.** 실행·확인 명령은 [telemetry README "분리 구성 E2E"](../../deploy/leafy-pc/telemetry/README.md). `TELEMETRY_CONFIG`에는 L3의 `telemetry-config.json` 절대 경로를 준다.
 
+**L4-N. Network Observer (Zeek).** 절차는 [leafy-pc README §6](../../deploy/leafy-pc/README.md#6-network-observer-zeek-이전). `deploy/leafy-pc/network-observer/.env`에 `LEAFY_BACKEND_CONTAINER`와 `OBSERVE_SUBNET`(backend 업무 네트워크의 /24 네트워크 주소)을 넣는다. 인터페이스 이름은 `start-zeek.sh`가 대역으로 찾는다.
+- 확인: `docker logs network-observer-zeek --tail 3`에 `[start-zeek] capture=<인터페이스>:<ifindex>`가 있다.
+- backend `docker restart` 뒤 Zeek이 실행 중인 namespace에서 lo를 제외한 활성 인터페이스가 기본 10초 동안 없으면 Zeek이 종료되고 Docker가 재시작을 시도한다. 비활성 Linux 터널(`tunl0` 등)은 무시한다. 재부착 여부는 Zeek 기동 시각이 갱신된 뒤 업무 트래픽을 발생시켜 `network-events.jsonl`에 새 이벤트가 들어오는지 확인한다. backend 기동이 늦어 Zeek이 재부착에 실패하면 backend 기동 후 `docker compose restart network-observer-zeek`를 실행한다.
+- 단일 네트워크에서 ISOLATE하면 활성 인터페이스가 사라져 RECONNECT 전까지 Zeek이 반복 재시작할 수 있다. 관리망 인터페이스가 활성 상태로 남아 있으면 Zeek은 업무망을 기다린다.
+- backend를 재생성(컨테이너 ID 변경)했으면 `docker compose up -d --force-recreate network-observer-zeek`를 실행한다 (#99).
+
 **L5. Agent (disabled로 먼저).**
 ```bash
 cd deploy/leafy-pc/remediation-agent

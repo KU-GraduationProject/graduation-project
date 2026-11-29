@@ -200,9 +200,10 @@ Zeek은 backend 컨테이너의 네트워크 namespace를 공유해야 하므로
 
 ```powershell
 git clone <이 저장소>; cd <저장소>\deploy\leafy-pc\network-observer
-copy .env.example .env      # AIOPS_TAILSCALE_IP, LEAFY_BACKEND_CONTAINER 채우기 (docker ps --format "{{.Names}}")
+copy .env.example .env      # AIOPS_TAILSCALE_IP, LEAFY_BACKEND_CONTAINER, OBSERVE_SUBNET 채우기 (docker ps --format "{{.Names}}")
 docker inspect <backend 컨테이너> --format "{{json .NetworkSettings.Networks}}"
 #   -> 키(예: deploy_default)를 config\observer.yml 의 REPLACE_WITH_LEAFY_DOCKER_NETWORK 자리에
+#   -> 그 업무 네트워크의 IPAddress 대역(/24 네트워크 주소, 예 172.20.0.0)을 .env 의 OBSERVE_SUBNET 에
 docker run --rm busybox nslookup host.docker.internal
 #   -> Address(IPv4)를 config\observer.yml 의 host_endpoints ip 에 (기본값 192.168.65.254 와 같으면 그대로)
 docker compose up -d --build
@@ -213,15 +214,17 @@ docker compose up -d --build
 ```powershell
 docker logs network-observer-enricher --tail 5
 #   "Docker API 연결 성공", "Docker metadata 갱신: N개 IP 매핑" (N은 frontend·backend·minio 등 3 이상, 0이면 네트워크 이름이 틀림)
-docker logs network-observer-zeek --tail 2        #   "listening on eth0"
+docker logs network-observer-zeek --tail 3        #   "[start-zeek] capture=<인터페이스>:<ifindex> subnet=<OBSERVE_SUBNET>", "listening on <인터페이스>"
 docker logs network-events-shipper --tail 10      #   [error] 없음
 ```
 
 JH 확인: `{log_type="network", src_service="frontend", dst_service="backend"}` 이벤트. `src_service`/`dst_service`가 전부 `unknown`이면 `docker_networks` 설정이 틀린 것입니다.
 
-- backend를 다시 만들면(재배포) Zeek이 이전 namespace에 남습니다. 이때 `docker compose restart network-observer-zeek`를 실행합니다.
+- 캡처 인터페이스 이름은 고정하지 않습니다. `start-zeek.sh`가 `OBSERVE_SUBNET` 대역을 가진 인터페이스를 찾아 캡처하고, 그 이름을 enricher에 넘깁니다(올인원과 같은 방식). 대역을 가진 인터페이스가 없으면 캡처하지 않고 기다립니다(관리망으로 대체하지 않음). `capture=` 로그가 안 나오면 `OBSERVE_SUBNET`을 확인합니다.
+- backend를 `docker restart`한 뒤 Zeek이 실행 중인 namespace에서 lo를 제외한 활성 인터페이스가 기본 10초 동안 없으면 Zeek이 종료됩니다. 비활성 Linux 터널(`tunl0` 등)은 무시합니다. Docker가 `restart: unless-stopped` 정책으로 Zeek을 다시 시작할 때 실행 중인 backend namespace에 붙습니다. Zeek 재시작 시점에 backend가 아직 실행 중이 아니어서 재부착에 실패하면, backend가 올라온 뒤 `docker compose restart network-observer-zeek`를 실행합니다.
+- 네트워크가 하나뿐인 backend를 ISOLATE하면 활성 인터페이스가 사라져 RECONNECT 전까지 Zeek이 반복 재시작할 수 있습니다. 관리망 인터페이스가 활성 상태로 남아 있으면 Zeek은 업무망을 기다립니다.
+- backend를 다시 만들면(재배포, 컨테이너 ID 변경) restart로는 다시 붙지 않습니다. 이때 `docker compose up -d --force-recreate network-observer-zeek`를 실행합니다(#99에서 자동화 예정).
 - 이 compose의 컨테이너 이름(`network-observer-zeek` 등)이 GC PC에 이미 있으면 충돌합니다. 예전 all-in-one 구성을 GC에서 돌린 적이 있다면 JH와 상의합니다.
-- backend가 Docker 네트워크 여러 개에 붙어 있으면 Zeek의 `-i eth0`과 `observer.yml`의 `interface`를 앱 트래픽 쪽 인터페이스로 맞춥니다.
 
 ## 7. 통합 확인 (GC가 실행 → JH가 확인)
 
