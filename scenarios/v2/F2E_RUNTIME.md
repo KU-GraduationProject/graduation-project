@@ -81,11 +81,18 @@
 
 ## 5. 측정 PC 배포 절차
 
-1. **이미지:** 앱 레포에서 `docker build --build-arg GRADLE_ARGS=-PwithFault -t gicks/ai-ops-leafy-backend:<sha>-fault .`
-   로 만든 이미지를 측정 PC 에 둔다(레지스트리 push 또는 측정 PC 에서 직접 빌드 — 사용자 승인 필요).
-2. **backend 재생성:** 기존 compose 목록 그대로 `BACKEND_TAG=<sha>-fault` 와
-   `SPRING_PROFILES_ACTIVE=dev,fault-injection` 으로 backend 만 다시 만든다. 재생성 뒤 backend netns Zeek 도 다시 만든다.
-   끝나면 원래 태그·프로필로 되돌린다(운영 상태에 훅을 남기지 않는다).
+1. **이미지:** `gicks/ai-ops-leafy-backend:f132edb-fault` (앱 레포 `feat/fault-injection-pool-hook` 커밋 `f132edb`,
+   `-PwithFault` 빌드, linux/amd64·arm64). 측정 PC 에서 `docker pull` 로 받는다.
+2. **backend 재생성(실행 동안만):** 기존 compose 목록 끝에 [compose.fault-injection.yml](../../deploy/leafy-pc/compose.fault-injection.yml)
+   을 붙인다. 이미지 태그는 `BACKEND_FAULT_TAG`, 프로필은 오버레이가 `dev,fault-injection` 으로 바꾼다.
+   ```powershell
+   $env:BACKEND_FAULT_TAG = "f132edb-fault"
+   docker compose -f docker-compose.yml -f docker-compose.hostdb.yml -f docker-compose.remote-logs.yml `
+     -f docker-compose.remote-metrics.yml -f deploy/leafy-pc/scratch/docker-compose.scratch.yml `
+     -f deploy/leafy-pc/compose.fault-injection.yml up -d --no-deps --no-build backend
+   ```
+   재생성하면 컨테이너 ID 가 바뀐다 → 맥 관측 바인딩 갱신, backend netns Zeek 재생성.
+   실행이 끝나면 오버레이를 빼고 같은 목록으로 backend 를 다시 만들어 원복한다(훅이 든 이미지를 운영 상태로 남기지 않는다).
 3. **지표 수집(선택):** [compose.backend-metrics.yml](../../deploy/leafy-pc/compose.backend-metrics.yml) 로 9090 을
    `LEAFY_TAILSCALE_IP` 에만 열고, 맥은 `split_setup.py aiops` 가 만든 `leafy-backend.yml` 을 `monitoring/prometheus/targets/` 로
    복사한다. `docker-compose.remote-metrics.yml` 이 이미 9090 을 열고 있으면 건너뛴다(중복 publish 금지).
