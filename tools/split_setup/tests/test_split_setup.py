@@ -66,18 +66,17 @@ class SplitSetupTests(unittest.TestCase):
         env = self.env(self.dir / "aiops/aiops.env")
         observations = parse_bindings(env["OBSERVATION_BINDINGS"].strip("'"))
         ids = {t.container_id for t in agent.targets.values()}
+        containers = [b for b in observations if b.identity.runtime == "container"]
         self.assertEqual(len(ids), 3)
         self.assertEqual(ids, {b.container.container_id for b in targets})
-        self.assertEqual({"/docker/" + i for i in ids}, {b.metrics["id"] for b in observations})
+        self.assertEqual({"/docker/" + i for i in ids}, {b.metrics["id"] for b in containers})
         self.assertEqual({b.agent_url for b in targets}, {URL})
-        self.assertEqual({b.identity.source for b in observations}, {agent.source})
+        self.assertEqual({b.identity.source for b in containers}, {agent.source})
         self.assertEqual(env["REMEDIATION_AGENT_URL"], URL)
         self.assertIn("ISOLATE", agent.targets["leafy-backend"].actions)
-        for job, port in (("leafy-telemetry", 9108), ("nginx-exporter", 9113), ("postgres-exporter", 9187)):
-            # site 라벨 계약: 세 대상 모두 관측 바인딩·collector 와 같은 site 를 붙인다
-            self.assertEqual(yaml.safe_load((self.dir / f"aiops/{job}.yml").read_text()),
-                             [{"targets": [f"100.64.0.2:{port}"], "labels": {"site": SITE}}], job)
-        self.assertEqual({b.identity.site for b in observations}, {SITE})
+        self.assertEqual(agent.dependencies, {})
+        self.assertEqual(yaml.safe_load((self.dir / "aiops/leafy-telemetry.yml").read_text()),
+                         [{"targets": ["100.64.0.2:9108"], "labels": {"site": SITE}}])
         telemetry = json.loads((self.dir / "leafy/telemetry-config.json").read_text())
         self.assertEqual(telemetry["targets"], {"backend": "leafy-backend", "frontend": "leafy-frontend",
                                                 "minio": "leafy-minio"})
@@ -86,7 +85,7 @@ class SplitSetupTests(unittest.TestCase):
     def test_generated_target_files_match_prometheus_file_sd_jobs(self):
         config = yaml.safe_load((ROOT / "monitoring/prometheus/prometheus.aiops.yml").read_text(encoding="utf-8"))
         jobs = {j["job_name"]: j for j in config["scrape_configs"]}
-        for job in setup.SCRAPE_TARGETS:
+        for job in (setup.TELEMETRY_JOB, "nginx-exporter", "postgres-exporter"):
             self.assertEqual(jobs[job]["file_sd_configs"][0]["files"], [f"/etc/prometheus/targets/{job}*.yml"])
             # exporter 는 site 라벨을 직접 내지 않는다 -> 대상 파일의 site 가 시계열에 붙어야 한다
             if job != setup.TELEMETRY_JOB:
@@ -108,6 +107,112 @@ class SplitSetupTests(unittest.TestCase):
         # job/instance 를 경보에 남기면 telemetry 바인딩과 충돌한다 → 룰이 빼야 한다.
         kept = {**labels, "job": "leafy-backend", "instance": "100.64.0.2:9090"}
         self.assertNotEqual(resolve_identity(kept, {}, observations)[2], "resolved")
+
+    def test_agent_dependency_flags_use_inspected_device_names_and_ids(self):
+        capture_name, enricher_name, backend_name = "device-capture", "device-enrich", "device-app"
+        self.rows[backend_name] = self.rows.pop("leafy-backend")
+        self.rows[backend_name]["Name"] = "/" + backend_name
+        self.rows[capture_name] = inspect_row("capture", 4)
+        self.rows[capture_name]["Name"] = "/" + capture_name
+        self.rows[capture_name]["HostConfig"]["NetworkMode"] = "container:" + self.rows[backend_name]["Id"]
+        self.rows[enricher_name] = inspect_row("enrich", 5)
+        self.rows[enricher_name]["Name"] = "/" + enricher_name
+        self.rows[enricher_name]["HostConfig"]["NetworkMode"] = "observer_net"
+        self.leafy("--container", "backend=" + backend_name,
+                   "--agent-dependency", capture_name + "=verify,recreate",
+                   "--agent-dependency", enricher_name + "=restart,restart")
+        agent = AgentConfig.model_validate(yaml.safe_load((self.dir / "agent/allowlist.yml").read_text()))
+        capture, enricher = agent.dependencies[backend_name]
+        self.assertEqual((capture.name, capture.image_id, capture.labels["com.docker.compose.service"],
+                          capture.on_restart, capture.on_recreate, capture.shares_parent_network),
+                         (capture_name, self.rows[capture_name]["Image"], "capture", "verify", "recreate", True))
+        self.assertEqual((enricher.name, enricher.on_restart, enricher.on_recreate, enricher.shares_parent_network),
+                         (enricher_name, "restart", "restart", False))
+        bundle = json.loads((self.dir / "leafy/aiops-bundle.json").read_text())
+        self.assertNotIn("dependencies", bundle)
+        self.aiops()
+        self.assertNotIn(capture_name, (self.dir / "aiops/remediation_targets.yml").read_text())
+
+    def test_agent_dependency_rejects_a_workload_or_the_wrong_namespace(self):
+        name = "other-capture"
+        self.rows[name] = inspect_row("capture", 4)
+        self.rows[name]["Name"] = "/" + name
+        self.rows[name]["HostConfig"]["NetworkMode"] = "container:wrong-backend"
+        for value in ("leafy-backend=restart,restart", name + "=verify,recreate"):
+            with self.subTest(value=value), self.assertRaises(setup.SetupError):
+                self.leafy("--agent-dependency", value)
+        self.assertFalse((self.dir / "agent/allowlist.yml").exists())
+
+    def test_casefold_name_collisions_do_not_overwrite_leafy_outputs(self):
+        written, _, _, _ = self.leafy()
+        before = {path: path.read_bytes() for path in written}
+        backend_alias = "LEAFY-Backend"
+        self.rows[backend_alias] = inspect_row("frontend", 2)
+        self.rows[backend_alias]["Name"] = "/" + backend_alias
+        for i, name in enumerate(("leafy-enrich", "LEAFY-Enrich"), start=4):
+            self.rows[name] = inspect_row("enrich", i)
+            self.rows[name]["Name"] = "/" + name
+
+        cases = [
+            ("--container", "frontend=" + backend_alias),
+            ("--agent-dependency", backend_alias + "=restart,restart"),
+            ("--agent-dependency", "leafy-enrich=restart,restart",
+             "--agent-dependency", "LEAFY-Enrich=restart,restart"),
+        ]
+        for options in cases:
+            with self.subTest(options=options), self.assertRaisesRegex(setup.SetupError, "이름 충돌"):
+                self.leafy("--force", *options)
+        self.assertEqual({path: path.read_bytes() for path in written}, before)
+
+    def test_casefold_direct_name_collision_does_not_overwrite_aiops_outputs(self):
+        self.leafy()
+        written, _ = self.aiops()
+        before = {path: path.read_bytes() for path in written}
+        bundle_path = self.dir / "leafy/aiops-bundle.json"
+        bundle = json.loads(bundle_path.read_text())
+        bundle["targets"][1]["name"] = bundle["targets"][0]["name"].upper()
+        bundle_path.write_text(json.dumps(bundle))
+
+        with self.assertRaisesRegex(setup.SetupError, "이름 충돌"):
+            self.aiops()
+        self.assertEqual({path: path.read_bytes() for path in written}, before)
+
+    def test_host_postgres_binding_env_and_exporter_targets(self):
+        self.leafy()
+        with patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("LEAFY_HOST_PG_")}):
+            self.aiops()
+        env = self.env(self.dir / "aiops/aiops.env")
+        defaults = setup.HOST_PG_DEFAULTS
+        self.assertEqual((env["LEAFY_HOST_PG_SITE"], env["LEAFY_HOST_PG_SOURCE"], env["LEAFY_HOST_PG_TARGET"]),
+                         (SITE, defaults["source"], defaults["target"]))
+        rows = parse_bindings(env["OBSERVATION_BINDINGS"].strip("'"))
+        self.assertEqual(len(rows), 4)
+        host = next(b for b in rows if b.identity.runtime == "host")
+        self.assertEqual(host.identity.to_dict(), {"site": SITE, "source": defaults["source"], "service": "db",
+                                                   "runtime": "host", "target": defaults["target"],
+                                                   "job": "UNKNOWN", "instance": "UNKNOWN", "observer": "UNKNOWN"})
+        self.assertEqual(host.match, {"site": SITE, "target": defaults["target"]})
+        self.assertEqual(host.logs, {"site": SITE, "service": "db", "runtime": "host", "target": defaults["target"]})
+        self.assertEqual((host.metrics, host.network), ({}, {}))
+        nginx = yaml.safe_load((self.dir / "aiops/nginx-exporter.yml").read_text())
+        self.assertEqual(nginx, [{"targets": ["100.64.0.2:9113"], "labels": {
+            "site": SITE, "source": f"{SITE}-docker", "service": "frontend", "runtime": "container",
+            "target": "leafy-frontend"}}])
+        pg = yaml.safe_load((self.dir / "aiops/postgres-exporter.yml").read_text())
+        self.assertEqual(pg, [{"targets": ["100.64.0.2:9187"], "labels": {
+            "site": SITE, "source": defaults["source"], "service": "db", "runtime": "host",
+            "target": defaults["target"]}}])
+
+    def test_host_postgres_identity_from_environment_and_rejects_collisions(self):
+        self.leafy()
+        with patch.dict(os.environ, {"LEAFY_HOST_PG_SOURCE": "fixture-pg-src", "LEAFY_HOST_PG_TARGET": "fixture-pg17"}):
+            self.aiops()
+        env = self.env(self.dir / "aiops/aiops.env")
+        self.assertEqual((env["LEAFY_HOST_PG_SOURCE"], env["LEAFY_HOST_PG_TARGET"]), ("fixture-pg-src", "fixture-pg17"))
+        for bad in ({"LEAFY_HOST_PG_SOURCE": f"{SITE}-docker"}, {"LEAFY_HOST_PG_TARGET": "leafy-backend"},
+                    {"LEAFY_HOST_PG_SOURCE": "stdout"}, {"LEAFY_HOST_PG_TARGET": "bad name"}):
+            with self.subTest(bad=bad), patch.dict(os.environ, bad), self.assertRaises(setup.SetupError):
+                self.aiops()
 
     def test_hmac_key_created_once_and_never_printed_or_overwritten(self):
         self.leafy()

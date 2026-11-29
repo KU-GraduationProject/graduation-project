@@ -282,6 +282,7 @@ class RecordStore:
             os.getenv(STATE_DIR_ENV, DEFAULT_STATE_DIR), STATE_FILE)
         self._lock = threading.RLock()
         self._records: dict = {}
+        self._lease_releases: dict = {}
         self._loaded = False
         self._writable = True
         self._load_error = False
@@ -290,6 +291,7 @@ class RecordStore:
     def load(self) -> None:
         with self._lock:
             self._records = {}
+            self._lease_releases = {}
             self._loaded = True
             if not os.path.isfile(self.path):
                 return
@@ -306,6 +308,16 @@ class RecordStore:
                 self._load_error = True
                 self._writable = False
                 return
+            lease_releases = raw.get("lease_releases", {})
+            if not isinstance(lease_releases, dict) or any(
+                not isinstance(body, dict) or body.get("approval_id") != approval_id
+                or not isinstance(body.get("state"), str) or type(body.get("expires_at")) is not int
+                for approval_id, body in lease_releases.items()
+            ):
+                self._load_error = True
+                self._writable = False
+                return
+            self._lease_releases = lease_releases
             for rid, body in (raw.get("records") or {}).items():
                 try:
                     self._records[rid] = RemediationRecord(**body)
@@ -325,7 +337,8 @@ class RecordStore:
             return
         payload = jsonable({"version": 1, "saved_at": utcnow(),
                             "records": {rid: r.as_dict()
-                                        for rid, r in self._records.items()}})
+                                        for rid, r in self._records.items()},
+                            "lease_releases": self._lease_releases})
         directory = os.path.dirname(self.path) or "."
         try:
             os.makedirs(directory, exist_ok=True)
@@ -390,6 +403,41 @@ class RecordStore:
             self._records = before
             return False
         return True
+
+    def get_lease_release(self, approval_id: str):
+        with self._lock:
+            self._ensure_loaded()
+            return copy.deepcopy(self._lease_releases.get(approval_id))
+
+    def create_lease_release(self, proposal: dict):
+        approval_id = proposal["approval_id"]
+        with self._lock:
+            self._ensure_loaded()
+            if (not self._writable or approval_id in self._lease_releases
+                    or proposal["remediation_id"] not in self._records):
+                return False
+            self._lease_releases[approval_id] = copy.deepcopy(proposal)
+            self._flush()
+            if not self._writable:
+                del self._lease_releases[approval_id]
+            return self._writable
+
+    def transition_lease_release(self, approval_id, current, new, **fields):
+        """Persist the human approval before the Controller sends a release to the Agent."""
+        with self._lock:
+            self._ensure_loaded()
+            before = self._lease_releases.get(approval_id)
+            if not self._writable or before is None or before["state"] != current:
+                return None
+            if new == "dispatching" and before["expires_at"] <= time.time():
+                return None
+            updated = {**before, **fields, "state": new}
+            self._lease_releases[approval_id] = updated
+            self._flush()
+            if not self._writable:
+                self._lease_releases[approval_id] = before
+                return None
+            return copy.deepcopy(updated)
 
     def create(self, record: RemediationRecord):
         with self._lock:
@@ -596,8 +644,14 @@ class RecordStore:
                 elif record.state == VERIFIED and record.recovery_mode not in (None, "none"):
                     record.state = RECOVERY_APPROVAL_REQUIRED
                     changed.append(record.remediation_id)
-            if changed:
+            release_changed = False
+            for proposal in self._lease_releases.values():
+                if proposal["state"] == "dispatching":
+                    proposal["state"] = "unknown"
+                    release_changed = True
+            if changed or release_changed:
                 self._flush()
+            if changed:
                 logger.error("[Store] manual reconciliation required: %s", changed)
             return changed
 

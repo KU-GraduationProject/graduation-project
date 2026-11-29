@@ -467,6 +467,92 @@ async def advance_plan(request: AdvanceRequest):
         previous=previous, link_kind="advance", steps=steps, step_index=index)
 
 
+def _lease_release_context(remediation_id, target):
+    record = record_store.get(remediation_id)
+    if record is None:
+        raise HTTPException(404, "stored_remediation_required")
+    selected = select_executor(record.action_type, executor)
+    try:
+        binding = recovery_mod.lease_release_binding(record, selected, target)
+    except recovery_mod.LeaseReleaseError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+    return record, selected, binding
+
+
+async def _lease_release_preview(record, selected, target, binding):
+    try:
+        return await asyncio.to_thread(recovery_mod.preview_lease_release, record, selected, target, binding)
+    except recovery_mod.LeaseReleaseError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+
+
+@app.post("/lease-release/preview", dependencies=[Depends(require_service_auth)])
+async def preview_lease_release(request: recovery_mod.LeasePreviewRequest):
+    record, selected, binding = _lease_release_context(request.remediation_id, request.target)
+    return await _lease_release_preview(record, selected, request.target, binding)
+
+
+@app.post("/lease-release/request", dependencies=[Depends(require_service_auth)])
+async def propose_lease_release(request: recovery_mod.LeaseReleaseRequest):
+    if not slack_settings.team_id or not slack_settings.channel_id:
+        raise HTTPException(503, "lease_release_approval_channel_unavailable")
+    record, selected, binding = _lease_release_context(request.remediation_id, request.target)
+    preview = await _lease_release_preview(record, selected, request.target, binding)
+    if request.snapshot_digest != preview["snapshot_digest"]:
+        raise HTTPException(409, "lease_snapshot_changed_preview_again")
+    approval = {
+        "approval_id": record_store.new_id(),
+        "remediation_id": request.remediation_id, "target": request.target,
+        "agent_id": preview["agent_id"], "binding": binding,
+        "snapshot_digest": preview["snapshot_digest"], "snapshot": preview["snapshot"],
+        "execution_state": preview["state"], "recovery_state": preview["recovery_state"],
+        "reason": request.reason, "state": "pending_approval",
+        "expires_at": int(time.time()) + min(120, slack_settings.approval_ttl),
+    }
+    if not record_store.create_lease_release(approval):
+        raise HTTPException(503, "lease_release_approval_store_unavailable")
+    delivery = await notifier.send_lease_release_request(approval)
+    if not delivery["sent"]:
+        record_store.transition_lease_release(approval["approval_id"], "pending_approval", "undelivered")
+        raise HTTPException(503, "lease_release_approval_delivery_failed")
+    return {"status": "pending_approval", "approval_id": approval["approval_id"],
+            "expires_at": approval["expires_at"]}
+
+
+async def _approve_lease_release(approval_id, user_id):
+    if not isinstance(approval_id, str) or not re.fullmatch(r"[a-f0-9]{32}", approval_id):
+        raise HTTPException(400, "invalid_lease_release_approval_id")
+    approval = record_store.get_lease_release(approval_id)
+    if approval is None:
+        raise HTTPException(404, "stored_lease_release_approval_required")
+    if approval["state"] != "pending_approval" or approval["expires_at"] <= time.time():
+        raise HTTPException(409, "lease_release_approval_expired_or_consumed")
+    _, selected, binding = _lease_release_context(approval["remediation_id"], approval["target"])
+    if binding != approval["binding"]:
+        raise HTTPException(409, "remote_lease_target_binding_changed")
+    approval = record_store.transition_lease_release(
+        approval_id, "pending_approval", "dispatching", approved_by=user_id,
+        approved_at=store_mod.utcnow(),
+    )
+    if approval is None:
+        if not record_store.writable:
+            raise HTTPException(503, "lease_release_approval_store_unavailable")
+        raise HTTPException(409, "lease_release_approval_expired_or_consumed")
+    state, audit = await asyncio.to_thread(recovery_mod.dispatch_lease_release, selected, approval)
+    if not record_store.transition_lease_release(approval_id, "dispatching", state, agent_audit=audit):
+        raise HTTPException(503, "lease_release_result_requires_agent_audit")
+    await _push_soc_event("aiops-remediation", {
+        "event": "operator_lease_release", "status": state,
+        "remediation_id": approval["remediation_id"], "target": approval["target"],
+        "approval_id": approval_id, "approved_by": user_id,
+    })
+    if state == "rejected":
+        raise HTTPException(409, "agent_lease_release_rejected_preview_again")
+    if state == "unknown":
+        raise HTTPException(503, "lease_release_result_requires_agent_audit")
+    return {"status": state, "approval_id": approval_id, "approved_by": user_id}
+
+
 @app.post("/recovery/request", dependencies=[Depends(require_service_auth)])
 async def request_app_recovery(request: RecoveryRequest):
     if request.operation != "request_recovery":
@@ -782,6 +868,12 @@ async def handle_slack_action(slack_payload, socket_mode=False):
         return JSONResponse(status_code=400, content={"error": "invalid_actions"})
     action = actions[0]
     action_id = action.get("action_id")
+    if action_id == "approve_lease_release":
+        try:
+            result = await _approve_lease_release(action.get("value"), user["id"])
+            return JSONResponse(status_code=200, content=result)
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
     if action_id not in ("approve_action", "reject_action", "approve_recovery"):
         return JSONResponse(status_code=400, content={"error": "unknown_action"})
     try:

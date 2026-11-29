@@ -61,6 +61,12 @@ python tools\split_setup\split_setup.py leafy --site gc-pc --aiops-ip <AIOps IP>
 
 **L4. 지표 collector.** 실행·확인 명령은 [telemetry README "분리 구성 E2E"](../../deploy/leafy-pc/telemetry/README.md). `TELEMETRY_CONFIG`에는 L3의 `telemetry-config.json` 절대 경로를 준다.
 
+**L4-N. Network Observer (Zeek).** 절차는 [leafy-pc README §6](../../deploy/leafy-pc/README.md#6-network-observer-zeek-이전). `deploy/leafy-pc/network-observer/.env`에 `LEAFY_BACKEND_CONTAINER`와 `OBSERVE_SUBNET`(backend 업무 네트워크의 /24 네트워크 주소)을 넣는다. 인터페이스 이름은 `start-zeek.sh`가 대역으로 찾는다.
+- 확인: `docker logs network-observer-zeek --tail 3`에 `[start-zeek] capture=<인터페이스>:<ifindex>`가 있다.
+- backend `docker restart` 뒤 Zeek이 실행 중인 namespace에서 lo를 제외한 활성 인터페이스가 기본 10초 동안 없으면 Zeek이 종료되고 Docker가 재시작을 시도한다. 비활성 Linux 터널(`tunl0` 등)은 무시한다. 재부착 여부는 Zeek 기동 시각이 갱신된 뒤 업무 트래픽을 발생시켜 `network-events.jsonl`에 새 이벤트가 들어오는지 확인한다. backend 기동이 늦어 Zeek이 재부착에 실패하면 backend 기동 후 `docker compose restart network-observer-zeek`를 실행한다.
+- 단일 네트워크에서 ISOLATE하면 활성 인터페이스가 사라져 RECONNECT 전까지 Zeek이 반복 재시작할 수 있다. 관리망 인터페이스가 활성 상태로 남아 있으면 Zeek은 업무망을 기다린다.
+- backend를 재생성(컨테이너 ID 변경)했으면 `docker compose up -d --force-recreate network-observer-zeek`를 실행한다 (#99).
+
 **L5. Agent (disabled로 먼저).**
 ```bash
 cd deploy/leafy-pc/remediation-agent
@@ -88,6 +94,16 @@ Windows는 `python tools\split_setup\split_setup.py aiops ... --aiops-ip (tailsc
 ```bash
 docker compose -f docker-compose.aiops.yml -f deploy/aiops-pc/remediation-remote.example.yml up -d --build
 ```
+
+**A2-V2. 분리 구성 V2 룰팩 (#93)** — AIOps compose는 `monitoring/{loki,prometheus}/rules-split`의 생성 룰을 마운트한다.
+```bash
+python3 tools/rulepack/generate_v2_split.py --bundle <aiops-bundle.json>   # 룰과 tools/rulepack/profiles/split-<site>.json 생성
+python3 tools/rulepack/generate_v2_split.py --bundle <aiops-bundle.json> --check   # 커밋본과 같은지(rc=0). 다르면 STALE
+```
+- 번들에서는 site/source/컨테이너 이름만 읽는다 (IP·id는 룰에 들어가지 않는다). 호스트 PG 정체성은 `LEAFY_HOST_PG_SOURCE`/`LEAFY_HOST_PG_TARGET`(기본값은 `split_setup.HOST_PG_DEFAULTS`)이며 생성기와 A1이 같은 값을 써야 한다.
+- A1 출력 중 `nginx-exporter.yml`, `postgres-exporter.yml`, `leafy-telemetry.yml`을 `monitoring/prometheus/targets/`로 복사한다 (Git 제외).
+- `aiops.env`의 `LEAFY_HOST_PG_SITE/SOURCE/TARGET`도 `.env`에 넣는다 (Fluentd가 호스트 PG 로그에 site/source/target 라벨을 붙인다. 비우면 붙지 않는다). 재생성 후 fluentd·loki·prometheus를 재시작한다.
+- 한계: Zeek 이벤트의 `observer_instance`가 null이라 Pipeline 네트워크 바인딩은 없다 (경보 정체성은 site/target 매칭). 호스트 PG의 DBConnectionLimit은 F2-c가 BLOCKED라 제외했다. 측정 PC에서 nginx-exporter(9113)·postgres-exporter(9187) 기동과 Tailscale 노출은 선행 확인이 필요하다 (`up{job="nginx-exporter"}`, `up{job="postgres-exporter"}`).
 
 **A3. 연결 확인**
 
@@ -138,3 +154,51 @@ docker compose -f docker-compose.aiops.yml -f deploy/aiops-pc/remediation-remote
 - 지표가 0/없다: collector `resources=0`이면 [telemetry README](../../deploy/leafy-pc/telemetry/README.md) 확인, `up=0`이면 9108 공유·ACL·방화벽
 - RCA가 `source_unmapped`: 경보 site와 `OBSERVATION_BINDINGS` site가 다르다 → L3·A1 재실행
 - 조치가 거부된다: 컨테이너 재생성으로 id가 바뀜 → L3·A1 재실행 후 재승인
+
+## #99 Agent lease 해소와 Observer 후속 조치
+
+### 실패한 조치의 lease 해소
+
+1. AIOps 장비에서 Controller 주소와 기존 서비스 인증 환경변수 `REMEDIATION_API_KEY`를 사용한다.
+   저장소의 `aiops/remediation`에서 `python -m lease_release_cli --url <Controller 주소> preview <원 조치 ID> <대상 이름>`을 실행한다.
+2. Agent 응답의 실제 컨테이너 ID, 실행·일시정지 상태, 네트워크 및 제한을 확인한다. 필요한 리소스 복구는 기존 복구 절차로 수행한다.
+   lease만 해소하려면 `python -m lease_release_cli --url <Controller 주소> request <원 조치 ID> <대상 이름> <snapshot_digest> --reason "<확인 내용과 해소 사유>"`로 별도 승인을 요청한다.
+3. 지정된 Slack 채널에서 스냅샷과 사유를 확인하고 승인한다. Agent가 적용하는 최대 2분의 승인 유효기간 안에 같은 컨테이너와 lease를 다시 확인해야 해소된다.
+   상태가 바뀐 경우 1단계부터 다시 진행한다. 타임아웃으로 결과가 불분명하면 원 조치의 서명된 Agent 상태 조회에서 `lease_release` 감사 기록을 확인한다.
+4. 원 조치·복구 결과와 `lease_release` 기록을 확인한 뒤, 필요하면 새 조치를 별도로 제안하고 승인받는다.
+
+Agent는 수동 확인과 승인 뒤 해당 lease만 제거한다. 리소스 복구 성공 여부는 기존 실행 결과와 별도의 검증으로 확인한다.
+
+### 의존 컨테이너 설정과 결과 확인
+
+L3의 `leafy` 명령에 `--agent-dependency`를 실행 순서대로 추가한다. 이름은 실제 장비의 컨테이너 이름을 환경에서 전달한다.
+다음 인수를 기존 L3 인수에 덧붙인다.
+
+```bash
+--agent-dependency "${ZEEK_CONTAINER}=verify,recreate" --agent-dependency "${ENRICHER_CONTAINER}=restart,restart"
+```
+
+PowerShell에서는 `"$($env:ZEEK_CONTAINER)=verify,recreate"`와 `"$($env:ENRICHER_CONTAINER)=restart,restart"`를 사용한다.
+생성기는 실제 이름·이미지 ID·Compose project/service·backend 네임스페이스 공유 여부를 검사한다.
+Agent `allowlist.yml`의 `dependencies`에만 이 항목을 저장한다. 인수를 생략하면 빈 목록으로 생성한다.
+RECREATE를 사용하려면 [배포 실행기 설정과 승인 절차](DEPLOYMENT_EXECUTOR.md)를 별도로 적용한다.
+
+- 같은 backend ID에서는 #97이 Zeek의 재부착을 담당한다. Agent는 제한된 시간 동안 실행 상태와 네임스페이스를 확인한 뒤 enricher를 처리한다.
+- 새 backend ID에서는 Agent가 등록된 Zeek의 이전 세대를 정지하고, 기존 볼륨과 읽기 전용 바인드 마운트를 사용해 새 세대를 만든다. backend와 Zeek 이미지 모두 `readlink /proc/self/ns/net`을 실행할 수 있어야 한다.
+- Agent 상태의 `execution`은 backend 결과이고 `evidence.dependency_recovery`는 각 의존 컨테이너의 결과다. 후속 조치가 실패하면 Controller의 전체 결과는 실패 또는 확인 불가로 남는다. 부분 재생성에서는 감사 기록의 이전 ID·이름을 확인하고 실제 상태를 점검한다.
+- 새 backend ID가 확인되면 결과의 `requires_rebinding`을 확인한다. 기존 절차대로 L3(`--force`, 같은 의존 등록 옵션 포함) → L6 → A1·A2와 배포 설정의 현재 ID·이미지 갱신을 수행한 뒤 새 조치를 승인한다.
+  이미 재생성된 observer를 확인한 뒤 갱신하며, 기존 승인으로 새 ID에 작업을 발행할 수 없다.
+
+### #97 머지 이후 최신 main에서 통합 검증
+
+#97의 최종 복구 주체는 동일 backend ID를 대상으로 한다고 가정한다. 별도 프로세스가 도입되면 이름이 바뀐 이전 Zeek이나 새 backend ID까지 조작하는지 확인한다.
+두 주체가 동일 의존 컨테이너에 쓰기를 수행할 수 있다면 측정 전에 소유권 조정 계약을 확인한다.
+
+| 검증 | 관찰할 결과 |
+|---|---|
+| 동일 ID RESTART 중 #97 재부착이 늦어짐 | Agent의 Zeek 재시작 호출 0회, #97 재부착 1회, enricher 후속 동작과 Agent 증거 확인 |
+| backend RECREATE | backend ID가 변경됨. Zeek 재생성 1회, 새 backend ID와 실제 두 네임스페이스 일치. 이전 Zeek이 재가동되지 않음 |
+| 같은 명령 재전송 및 Agent 재기동 | 같은 조치 ID로 Zeek·enricher 추가 변경 없음. 중단된 조치는 상태 조회와 승인된 해소로 확인 |
+| 바인딩과 승인 | 오래된 ID 및 승인 거부, 기존 바인딩 갱신 이후 새 승인만 수락 |
+| 네트워크 이벤트 | 양쪽 조치 후 새 요청을 발생시키고 조치 이후 시각의 Zeek 로그, `network-events.jsonl`, Loki 수신 확인 |
+| lease 실측 | 실제 복구 실패 뒤 기존 lease로 새 조치가 거부됨. 미서명 해소 거부, 운영자 승인 후 감사 기록 및 새 승인 조치 수락 확인 |

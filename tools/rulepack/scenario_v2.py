@@ -295,3 +295,139 @@ def build_allinone(config, allowlist):
                          "Container CPU >0.5 core for 2m while nginx request rate did not increase (process-driven load suspect).",
                          hold="2m"))
     return logs, prom, excluded
+
+
+# ── Split (측정 PC "site" runs Leafy; AIOps PC runs Loki/Prometheus) ───────────
+# Identity comes from the Leafy-PC bundle (site/source/container names). Loki app
+# streams carry site/service/container_name/runtime (their `source` label is
+# stdout/stderr). Host PostgreSQL logs and exporters carry the host identity.
+SPLIT_SERVICES = ("frontend", "backend", "minio")
+SPLIT_NETWORK = {"observer": "network-observer", "observer_instance": None}
+SPLIT_EXPORTERS = {"nginx": {"job": "nginx-exporter"},
+                   "postgres": {"job": "postgres-exporter", "database": "leafy"}}
+# security-rules.yml SQLInjectionAttempt pattern; the split variant also accepts the
+# URL-encoded forms of `=`, `'` and `(` that nginx logs verbatim in request_uri.
+SQLI_ORIGINAL = r"(?i)(union.{0,3}select|or.{0,3}1=1|drop.{0,3}table|sleep\(|extractvalue|information_schema|admin'--|and.{0,3}1=1)"
+SQLI_SPLIT = (SQLI_ORIGINAL.replace("=", "(?:=|%3d)").replace("'", "(?:'|%27)")
+              .replace(r"sleep\(", r"sleep(?:\(|%28)"))
+
+
+def _split_name(value, what):
+    if type(value) is not str or not NAME.fullmatch(value) or "REPLACE" in value.upper():
+        raise ValueError(f"split {what} must be a real name, not a placeholder")
+    return value
+
+
+def validate_split(config):
+    keys = {"version", "mode", "site", "source", "thresholds", "targets", "network", "host_postgres", "exporters"}
+    if not isinstance(config, dict) or set(config) != keys:
+        raise ValueError("split profile requires " + "/".join(sorted(keys)))
+    if type(config["version"]) is not int or config["version"] != 1 or config["mode"] != "split":
+        raise ValueError("split profile version 1 / mode split required")
+    site, source = _split_name(config["site"], "site"), _split_name(config["source"], "source")
+    if source.lower() in ("stdout", "stderr"):
+        raise ValueError("split source must be a producer, not stdout/stderr")
+    if config["thresholds"] != DEFAULTS or any(type(v) is not int for v in config["thresholds"].values()):
+        raise ValueError("split keeps the #85 default thresholds")
+    targets = config["targets"]
+    if not isinstance(targets, dict) or not targets or not set(targets) <= set(SPLIT_SERVICES):
+        raise ValueError("split targets must be a nonempty subset of " + "/".join(SPLIT_SERVICES))
+    names = [_split_name(n, "target") for n in targets.values()]
+    if len(set(names)) != len(names):
+        raise ValueError("split target names must be unique")
+    if config["network"] is not None and (config["network"] != SPLIT_NETWORK or "backend" not in targets):
+        raise ValueError("split network requires the zeek observer (null instance) on backend")
+    pg = config["host_postgres"]
+    if pg is not None:
+        if not isinstance(pg, dict) or set(pg) != {"site", "source", "target"}:
+            raise ValueError("host_postgres requires site/source/target")
+        for k in pg:
+            _split_name(pg[k], "host_postgres " + k)
+        if pg["site"] != site or pg["source"] == source or pg["source"].lower() in ("stdout", "stderr") or pg["target"] in names:
+            raise ValueError("host_postgres needs the profile site, its own source and a non-container target")
+    ex = config["exporters"]
+    if (not isinstance(ex, dict) or not set(ex) <= set(SPLIT_EXPORTERS)
+            or any(ex[k] != SPLIT_EXPORTERS[k] for k in ex)):
+        raise ValueError("split exporters must be the standard nginx-exporter/postgres-exporter jobs")
+    if "nginx" in ex and "frontend" not in targets:
+        raise ValueError("nginx exporter requires the frontend target")
+
+
+def build_split(config, allowlist):
+    """Return (loki_rules, prometheus_rules, excluded) for the split deployment."""
+    validate_split(config)
+    site, source, t, targets = config["site"], config["source"], config["thresholds"], config["targets"]
+    pg, exporters = config["host_postgres"], config["exporters"]
+    logs, prom, excluded = [], [], []
+    def ident(service):
+        return {"site": site, "source": source, "service": service, "runtime": "container", "target": targets[service]}
+    def stream(service, **extra):
+        return selector({"site": site, "service": service, "container_name": targets[service],
+                         "runtime": "container", **extra})
+    def pg_ident():
+        return {"site": pg["site"], "source": pg["source"], "service": "db", "runtime": "host", "target": pg["target"]}
+    if "frontend" in targets:
+        i = ident("frontend")
+        p = json_fields(stream("frontend", log_format="json"), ("status",))
+        p += ' | v2_status >= 400 | v2_status < 500 | v2_status != 401 | __error__=""'
+        logs.append(rule("V2ReconScan", f"sum(count_over_time({p} [1m])) > 50", i,
+                         "4xx (not 401) surge is a scan symptom; compare normal broken links. Notify only."))
+        p = json_fields(stream("frontend", log_format="json"), ("request_uri",))
+        p += " | v2_request_uri=~" + json.dumps(TRAVERSAL_PATTERN)
+        r = rule("PathTraversalAttempt", f"sum(count_over_time({p} [2m])) > 0", i,
+                 "Request URI contains ../ (raw or encoded) or /etc/passwd. Known-path probes (/.git, /.env) are V2ReconScan.")
+        r["labels"]["severity"] = "critical"
+        logs.append(r)
+        logs.append(rule("SQLInjectionAttempt", f'sum(count_over_time({stream("frontend")} |~ {json.dumps(SQLI_SPLIT)} [2m])) > 5', i,
+                         "SQL injection pattern (raw or URL-encoded) in frontend access log; 2nd-stage signal after HighNginxRequestRate."))
+    if "backend" in targets:
+        i = ident("backend")
+        s = stream("backend")
+        logs.append(rule("V2LoginBruteForce", f'sum(count_over_time({s} |= "[AUTH] 로그인 실패" [2m])) >= {t["login_failures"]}', i,
+                         "Aggregate authentication failures; no account identity or lock permission."))
+        logs.append(rule("V2DependencyErrors", f'sum(count_over_time({s} |~ {json.dumps(DEPENDENCY_PATTERN)} [2m])) >= {t["dependency_errors"]}', i,
+                         "Object-store/SDK connection errors; inspect outage versus deployment/configuration failure.", "infra"))
+    if config["network"]:
+        p = allinone_network_pipeline(config)
+        ext = unauthorized(p, allowlist)
+        ext += ' | json v2_bytes_sent="bytes_sent" | v2_bytes_sent!="" | v2_bytes_sent >= 0 | v2_bytes_sent <= 4096 | __error__=""'
+        conns = f'sum by (v2_dst_ip, v2_dst_port, v2_protocol, v2_connection_id) (count_over_time({ext} [5m]))'
+        logs.append(rule("V2RepeatedExternalConnections", f'count by (v2_dst_ip, v2_dst_port, v2_protocol) ({conns}) >= {t["external_connections"]}',
+                         ident("backend"), "Repeated small connections outside allowlist; periodicity/C2 intent require RCA."))
+        private = r"^(10\..*|192\.168\..*|172\.(1[6-9]|2[0-9]|3[01])\..*)$"
+        endpoints = f'sum by (v2_dst_ip, v2_dst_port, v2_protocol) (count_over_time({p} | v2_dst_ip=~{json.dumps(private)} [2m]))'
+        logs.append(rule("V2InternalPortScan", f'count({endpoints}) >= {t["internal_endpoints"]}', ident("backend"),
+                         "Distinct internal IP/port fan-out; verify authorized maintenance before isolation."))
+        excluded.append("V2UnauthorizedDataTransfer/V2UnauthorizedTransferEarly: existing UnauthorizedDataTransfer/"
+                        "UnauthorizedTransferEarly (Pipeline rulegen, same allowlist) already cover the same split events")
+    else:
+        excluded.append("Network signals: zeek observer or backend target missing")
+    if pg:
+        s = selector({"site": pg["site"], "service": "db", "runtime": "host", "target": pg["target"]})
+        r = rule("UnauthorizedDBAccess", f'sum(count_over_time({s} |= "authentication failed" [2m])) > 3', pg_ident(),
+                 "More than 3 PostgreSQL authentication failures in 2m on the host PostgreSQL.")
+        r["labels"]["severity"] = "critical"
+        logs.append(r)
+        excluded.append("DBConnectionLimit: host jsonlog has no \"FATAL:\" text prefix, and F2-c is BLOCKED on the Windows host PostgreSQL 17")
+    else:
+        excluded.append("UnauthorizedDBAccess/DBConnectionLimit: host PostgreSQL identity missing")
+    if pg and "postgres" in exporters:
+        e = exporters["postgres"]
+        labels = {"job": e["job"], "site": site, "datname": e["database"]}
+        prom.append(rule("V2DBReadSurge", f'sum(rate(pg_stat_database_tup_returned{selector(labels)}[2m])) > {t["db_rows_per_second"]}',
+                         pg_ident(), "Database rows visited per second, not rows exfiltrated. Backup can also match.", hold="30s"))
+    else:
+        excluded.append("DB read surge: host PostgreSQL identity or postgres-exporter missing")
+    if "nginx" in exporters:
+        nginx = selector({"job": exporters["nginx"]["job"], "site": site})
+        flat = (f"sum(rate(nginx_http_requests_total{nginx}[1m])) <= 1.5 * "
+                f"sum(rate(nginx_http_requests_total{nginx}[30m] offset 2m)) + 1")
+        for service, name in targets.items():
+            cpu = (f'sum(irate(container_cpu_usage_seconds_total{{id=~"/docker/.+",cpu="total",site={json.dumps(site)}}}[30s])'
+                   f' * on(id) group_left(name) container_name_info{{name={json.dumps(name)},site={json.dumps(site)}}}) > 0.5')
+            prom.append(rule("CpuSaturationWithoutTraffic", f"({cpu}) and on() ({flat})", ident(service),
+                             "Container CPU >0.5 core for 2m while nginx request rate did not increase (process-driven load suspect).",
+                             hold="2m"))
+    else:
+        excluded.append("CpuSaturationWithoutTraffic: nginx-exporter missing")
+    return logs, prom, excluded

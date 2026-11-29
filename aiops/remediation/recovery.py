@@ -17,13 +17,19 @@ ISOLATE 가 require_approval 인 이유: 공격이 진행 중이라면 TTL 만�
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Literal
+
+from pydantic import Field, field_validator
 
 import evidence as evidence_mod
 import store as store_mod
+from agent.contract import StrictModel
 from executor.base import RECOVERY_ACTION, SUCCESS, ExecutionResult
-from executor.identity import validate_bindings
+from executor.identity import configured_target_binding, validate_bindings
+from executor.remote import HTTP_ERRORS, RemoteExecutor
 from executor.router import route_action
 
 logger = logging.getLogger(__name__)
@@ -245,3 +251,94 @@ def timings_event(record) -> dict:
 
 def now_ts() -> float:
     return time.time()
+
+
+class LeasePreviewRequest(StrictModel):
+    operation: Literal["preview_lease_release"]
+    remediation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    target: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+class LeaseReleaseRequest(StrictModel):
+    operation: Literal["request_lease_release"]
+    remediation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    target: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+    snapshot_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    reason: str = Field(min_length=1, max_length=256)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value):
+        if not value.strip() or not value.isprintable():
+            raise ValueError("operator_reason_required")
+        return value.strip()
+
+
+class LeaseReleaseError(ValueError):
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+
+
+def lease_release_binding(record, selected, target):
+    """The existing record and current config must select the same remote Agent."""
+    if (not isinstance(selected, RemoteExecutor) or record.executor_name != "remote"
+            or target not in record.targets):
+        raise LeaseReleaseError(409, "live_remote_record_required")
+    try:
+        original = record.target_bindings[target]
+        transport = original.get("transport") or original
+        configured = configured_target_binding(record.identity, record.targets, selected)
+        if (original.get("identity") != record.identity
+                or transport["agent_url"].rstrip("/") != selected.base_url
+                or transport["agent_id"] != configured["agent_id"]
+                or transport.get("controller_id", selected.controller_id) != selected.controller_id):
+            raise ValueError()
+        return {**configured, "controller_id": selected.controller_id}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise LeaseReleaseError(409, "remote_lease_target_binding_changed") from None
+
+
+def preview_lease_release(record, selected, target, binding):
+    try:
+        response = selected.request("GET", f"/v1/leases/{record.remediation_id}/{target}")
+        if response.status_code in (403, 404, 409):
+            raise LeaseReleaseError(response.status_code, "agent_lease_preview_rejected")
+        response.raise_for_status()
+        preview = response.json()
+        snapshot = preview["snapshot"]
+        expected = binding["container"]
+        if (preview["remediation_id"] != record.remediation_id or preview["target"] != target
+                or preview["agent_id"] != binding["agent_id"]
+                or not re.fullmatch(r"[a-f0-9]{64}", preview["snapshot_digest"])
+                or snapshot["identity"] != record.identity
+                or any(snapshot[key] != expected[key] for key in ("container_id", "image_id", "labels"))):
+            raise LeaseReleaseError(409, "agent_snapshot_binding_mismatch")
+        return preview
+    except LeaseReleaseError:
+        raise
+    except (*HTTP_ERRORS, KeyError, TypeError, ValueError, AttributeError):
+        raise LeaseReleaseError(503, "agent_lease_preview_unavailable") from None
+
+
+def dispatch_lease_release(selected, approval):
+    """Send a persisted Slack approval once; the Agent atomically releases and audits."""
+    command = {key: approval[key] for key in ("remediation_id", "target", "agent_id",
+               "snapshot_digest", "approval_id", "approved_by", "reason", "expires_at")}
+    if command["expires_at"] <= time.time():
+        return "rejected", {}
+    try:
+        response = selected.request("POST", "/v1/lease-releases", command)
+        if response.status_code in (400, 401, 403, 404, 409, 422):
+            return "rejected", {}
+        response.raise_for_status()
+        result = response.json()
+        if (result["status"] == "lease_released"
+                and all(result[key] == value for key, value in command.items() if key != "expires_at")
+                and result["snapshot"] == approval["snapshot"]
+                and result["state"] == approval["execution_state"]
+                and result["recovery_state"] == approval["recovery_state"]):
+            return "lease_released", result
+    except (*HTTP_ERRORS, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return "unknown", {}

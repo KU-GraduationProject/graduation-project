@@ -29,15 +29,24 @@ def alert():
 
 
 class ManualApprovalHandoffTests(unittest.IsolatedAsyncioTestCase):
-    async def send(self, analysis=None, answer=None, error=False, identity_status="resolved", notice=True,
-                   auto=False):
+    async def send(self, analysis=None, answer=None, identity_status="resolved", notice=True,
+                   auto=False, *, action_response=None, action_error=None, notify_response=None):
         seen = []
+
         async def handler(request):
             seen.append(request)
-            if error:
-                raise httpx.ReadTimeout("fixture timeout")
-            return httpx.Response(200, json=answer or {"status":"pending_approval", "remediation_id":"fixture-rid",
-                                                       "dispatch":{"sent":True}})
+            if request.url.path == "/notify":
+                if notify_response is not None:
+                    return notify_response
+                return httpx.Response(200, json={"status": "notification_only", "dispatch": {"sent": True}})
+            self.assertEqual(request.url.path, "/action")
+            if action_error is not None:
+                raise action_error
+            if action_response is not None:
+                return action_response
+            return httpx.Response(200, json=answer or {"status": "pending_approval", "remediation_id": "fixture-rid",
+                                                       "dispatch": {"sent": True}})
+
         original = httpx.AsyncClient
         with patch.object(main.settings, "remediation_notification_enabled", notice), \
              patch.object(main.settings, "remediation_approval_enabled", True), \
@@ -78,11 +87,58 @@ class ManualApprovalHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0].url.path, "/notify")
         self.assertFalse(result["remediation_dispatched"])
 
-    async def test_ambiguous_delivery_never_falls_back_to_another_action_request(self):
-        seen, result = await self.send(error=True)
-        self.assertEqual(len(seen), 1)
-        self.assertEqual(result["handoff_status"], "approval_proposal_unconfirmed")
+    async def test_action_client_errors_fall_back_to_signed_notify_once(self):
+        for code in (400, 409, 422, 429):
+            with self.subTest(code=code):
+                seen, result = await self.send(action_response=httpx.Response(code, text="fixture rejection detail"))
+                self.assertEqual([request.url.path for request in seen], ["/action", "/notify"])
+                notice = seen[1]
+                self.assertEqual(json.loads(notice.content)["operation"], "notify_only")
+                self.assertEqual(
+                    notice.headers[SIGNATURE_HEADER], sign("fixture-api-key", notice.headers[TIMESTAMP_HEADER], notice.content)
+                )
+                self.assertEqual(result["proposal_rejected_status"], code)
+                self.assertEqual(result["handoff_status"], "notification_sent")
+                self.assertTrue(result["notification_dispatched"])
+                self.assertFalse(result["remediation_dispatched"])
+
+    async def test_action_rejection_never_logs_response_details_or_request_url(self):
+        with self.assertNoLogs(level="INFO"):
+            await self.send(action_response=httpx.Response(422, text="fixture rejection detail"))
+
+    async def test_action_rejection_preserves_unsent_notify_outcome(self):
+        seen, result = await self.send(
+            action_response=httpx.Response(409),
+            notify_response=httpx.Response(200, json={"dispatch": {"sent": False}}),
+        )
+        self.assertEqual([request.url.path for request in seen], ["/action", "/notify"])
+        self.assertEqual(result["proposal_rejected_status"], 409)
+        self.assertEqual(result["handoff_status"], "notification_not_sent")
+        self.assertFalse(result["notification_dispatched"])
         self.assertFalse(result["remediation_dispatched"])
+
+    async def test_action_rejection_does_not_fall_back_when_notifications_disabled(self):
+        seen, result = await self.send(notice=False, action_response=httpx.Response(422))
+        self.assertEqual([request.url.path for request in seen], ["/action"])
+        self.assertEqual(result["proposal_rejected_status"], 422)
+        self.assertEqual(result["handoff_status"], "manual_review_required")
+        self.assertFalse(result["notification_dispatched"])
+
+    async def test_ambiguous_delivery_does_not_fall_back_to_notify(self):
+        cases = {
+            "server error": {"action_response": httpx.Response(500)},
+            "timeout": {"action_error": httpx.ReadTimeout("fixture timeout")},
+            "connection error": {"action_error": httpx.ConnectError("fixture connection error")},
+            "invalid JSON": {"action_response": httpx.Response(200, text="invalid JSON")},
+        }
+        for case, response in cases.items():
+            with self.subTest(case=case):
+                seen, result = await self.send(**response)
+                self.assertEqual([request.url.path for request in seen], ["/action"])
+                self.assertEqual(result["handoff_status"], "approval_proposal_unconfirmed")
+                self.assertNotIn("proposal_rejected_status", result)
+                self.assertFalse(result["notification_dispatched"])
+                self.assertFalse(result["remediation_dispatched"])
 
     async def test_http_200_without_pending_record_does_not_claim_approval_created(self):
         seen, result = await self.send(answer={"status":"executed"})

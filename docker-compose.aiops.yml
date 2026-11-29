@@ -38,6 +38,10 @@ services:
     environment:
       # 24225(PostgreSQL Fluent Bit) 송신자 인증. 팀원 PC Fluent Bit의 Shared_Key와 같아야 한다.
       FLUENTD_PG_SHARED_KEY: ${FLUENTD_PG_SHARED_KEY:?FLUENTD_PG_SHARED_KEY 를 .env 에 설정 (팀원 PC Fluent Bit Shared_Key와 동일)}
+      # 호스트 PG 로그의 출처 라벨(site/source/target). split_setup.py aiops가 aiops.env에 써 준다. 비우면 라벨을 붙이지 않는다.
+      LEAFY_HOST_PG_SITE: ${LEAFY_HOST_PG_SITE:-}
+      LEAFY_HOST_PG_SOURCE: ${LEAFY_HOST_PG_SOURCE:-}
+      LEAFY_HOST_PG_TARGET: ${LEAFY_HOST_PG_TARGET:-}
     ports:
       # 0.0.0.0 공개 금지. Tailscale 인터페이스에만 바인딩한다 (Tailscale ACL로 팀원 PC만 허용).
       # Docker log driver는 UDP heartbeat를 쓰지 않으므로 TCP만 연다.
@@ -61,7 +65,9 @@ services:
     container_name: prometheus
     volumes:
       - ./monitoring/prometheus/prometheus.aiops.yml:/etc/prometheus/prometheus.yml:ro
-      - ./monitoring/prometheus/rules:/etc/prometheus/rules:ro
+      # 분리 구성(#93): 원본 rules/ 대신 생성된 룰 두 파일만 마운트한다 (같은 사건 이중 경보 방지).
+      - ./monitoring/prometheus/rules-split/alert.rules.yml:/etc/prometheus/rules/alert.rules.yml:ro
+      - ./monitoring/prometheus/rules-split/v2-split.rules.yml:/etc/prometheus/rules/v2-split.rules.yml:ro
       # 팀원 PC exporter 주소 (file_sd). 실제 주소 파일은 커밋하지 않는다 -> targets/README.md
       - ./monitoring/prometheus/targets:/etc/prometheus/targets:ro
       - prometheus_data:/prometheus
@@ -97,7 +103,7 @@ services:
       - "127.0.0.1:3100:3100"
     volumes:
       - ./monitoring/loki/loki-config.yml:/etc/loki/local-config.yaml:ro
-      - ./monitoring/loki/rules:/loki/rules
+      - ./monitoring/loki/rules-split:/loki/rules
       - loki_data:/loki
     command: -config.file=/etc/loki/local-config.yaml -target=all
     networks:
