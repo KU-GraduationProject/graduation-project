@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -20,6 +21,8 @@ from test_scenario_v2 import config as split_config, event, native_matches
 LOGCLI = os.getenv("M5_LOGCLI")
 PROMTOOL = os.getenv("M5_PROMTOOL")
 ROOT = gen.ROOT
+sys.path.insert(0, str(ROOT / "aiops/pipeline"))
+from identity import parse_bindings, resolve_identity
 
 
 def policy():
@@ -37,6 +40,17 @@ def by_name(kind, name):
 
 def inner(expr, window):
     return expr.split("count_over_time(", 1)[1].rsplit(" [" + window + "]", 1)[0]
+
+
+def bindings():
+    line = next(line for line in gen.OUTPUTS["bindings"].read_text().splitlines()
+                if line.startswith("OBSERVATION_BINDINGS='"))
+    return parse_bindings(line.removeprefix("OBSERVATION_BINDINGS='").removesuffix("'"))
+
+
+def legacy_prometheus_rules():
+    document = yaml.safe_load(gen.OUTPUTS["prometheus_legacy"].read_text())
+    return {rule["alert"]: rule for group in document["groups"] for rule in group["rules"]}
 
 
 class AllInOneContractTests(unittest.TestCase):
@@ -76,14 +90,12 @@ class AllInOneContractTests(unittest.TestCase):
             self.assertEqual(gen.OUTPUTS[k].read_text(), text, k)
 
     def test_check_detects_stale_file_without_writing(self):
-        path = gen.OUTPUTS["prometheus"]
-        original = path.read_text()
-        try:
-            path.write_text(original + "# drift\n")
-            self.assertEqual(gen.main(["--check"]), 1)
-            self.assertEqual(path.read_text(), original + "# drift\n")
-        finally:
-            path.write_text(original)
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            stale = Path(directory) / "bindings.env"
+            stale.write_text("# drift\n")
+            with patch.dict(gen.OUTPUTS, bindings=stale):
+                self.assertEqual(gen.main(["--check"]), 1)
+            self.assertEqual(stale.read_text(), "# drift\n")
 
     def test_rules_bind_only_existing_labels_and_no_machine_specific_values(self):
         text = "".join(p.read_text() for p in gen.OUTPUTS.values())
@@ -105,17 +117,64 @@ class AllInOneContractTests(unittest.TestCase):
         self.assertNotIn("VulnerabilityScanningDetected", loaded)
         self.assertNotIn("V2UnauthorizedDataTransfer", loaded)
         self.assertIn("UnauthorizedDataTransfer", loaded)
-        prom = [r["alert"] for p in (gen.OUTPUTS["prometheus"], ROOT / "monitoring/prometheus/rules/alert.rules.yml")
+        prom = [r["alert"] for p in (gen.OUTPUTS["prometheus"], gen.OUTPUTS["prometheus_legacy"])
                 for g in yaml.safe_load(p.read_text())["groups"] for r in g["rules"]]
-        self.assertIn("HighCpuUsage", prom)  # existing rule kept
+        self.assertTrue(set(legacy_prometheus_rules()).isdisjoint(
+            rule["alert"] for rule in rules("prometheus")))
+        self.assertEqual({name: prom.count(name) for name in legacy_prometheus_rules()},
+                         dict.fromkeys(legacy_prometheus_rules(), 1))
 
     def test_compose_mounts_generated_rules(self):
         compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
         self.assertIn("./monitoring/loki/rules-allinone:/loki/rules", compose["loki"]["volumes"])
-        self.assertIn("./monitoring/prometheus/rules:/etc/prometheus/rules", compose["prometheus"]["volumes"])
+        mounts = compose["prometheus"]["volumes"]
+        for kind in ("prometheus", "prometheus_legacy"):
+            rule_file = gen.OUTPUTS[kind]
+            self.assertIn(f"./{rule_file.relative_to(ROOT)}:/etc/prometheus/rules/{rule_file.name}:ro", mounts)
+        self.assertFalse(any(":/etc/prometheus/rules:" in m or m.endswith(":/etc/prometheus/rules")
+                             for m in mounts))
+        pipeline = compose["pipeline"]
+        self.assertIn("./" + str(gen.OUTPUTS["bindings"].relative_to(ROOT)), pipeline["env_file"])
+        self.assertNotIn("OBSERVATION_BINDINGS", pipeline["environment"])
+        for service in gen.profile_from_repo()["targets"]:
+            self.assertEqual(compose[service]["labels"]["aiops.site"], "allinone")
+            self.assertIn("aiops.site", compose[service]["logging"]["options"]["labels"].split(","))
         prom = yaml.safe_load((ROOT / "monitoring/prometheus/prometheus.yml").read_text())
         self.assertIn("/etc/prometheus/rules/*.yml", prom["rule_files"])
         self.assertFalse(any(c.get("action") == "keep" for j in prom["scrape_configs"] for c in j.get("metric_relabel_configs", [])))
+
+    def test_legacy_prometheus_copy_changes_only_labels(self):
+        source = yaml.safe_load((ROOT / "monitoring/prometheus/rules/alert.rules.yml").read_text())
+        expected = deepcopy(source)
+        copies = legacy_prometheus_rules()
+        self.assertEqual(len(copies), 6)
+        for group in expected["groups"]:
+            for rule in group["rules"]:
+                original_labels = rule["labels"]
+                rule["labels"] = copies[rule["alert"]]["labels"]
+                self.assertEqual({k: rule["labels"][k] for k in original_labels}, original_labels)
+                self.assertEqual({k: rule["labels"][k] for k in ("site", "source", "id", "job", "instance")},
+                                 {"site": "allinone", "source": "allinone-compose", "id": "", "job": "", "instance": ""})
+        self.assertEqual(yaml.safe_load(gen.OUTPUTS["prometheus_legacy"].read_text()), expected)
+
+    def test_default_bindings_and_v2_alert_identities(self):
+        rows = bindings()
+        targets = gen.profile_from_repo()["targets"]
+        self.assertEqual(len(rows), len(targets))
+        for row in rows:
+            service = row.identity.service
+            self.assertEqual(row.identity.target, targets[service])
+            self.assertEqual(row.match, {"site": "allinone", "target": targets[service]})
+            self.assertEqual(row.logs, {"site": "allinone", "service": service, "runtime": "container",
+                                        "container_name": targets[service]})
+            self.assertEqual((row.metrics, row.network), ({}, {}))
+        for rule in rules("loki") + rules("prometheus"):
+            labels, annotations = rule["labels"], rule["annotations"]
+            with self.subTest(alert=rule["alert"], labels=labels):
+                identity, _, status = resolve_identity(labels, annotations, rows)
+                self.assertEqual((identity.target, status), (labels["target"], "resolved"))
+                for extras in ({"id": "/docker/" + "a" * 64}, {"target": "leafy-unmapped"}):
+                    self.assertNotEqual(resolve_identity({**labels, **extras}, annotations, rows)[2], "resolved")
 
     def test_split_mode_output_unchanged_and_guard_kept(self):
         b = release.render(profile(), split_config())
@@ -188,6 +247,47 @@ class AllInOneNativeMetricTests(unittest.TestCase):
              "alert_rule_test": [{"eval_time": "2m", "alertname": r["alert"], "exp_alerts": [{"exp_labels": r["labels"], "exp_annotations": r["annotations"]}]}]},
             {"interval": "5s", "input_series": [{"series": m % "leafy", "values": "0+40000x72"}],
              "alert_rule_test": [{"eval_time": "2m", "alertname": r["alert"], "exp_alerts": []}]}])
+
+    def test_native_legacy_alert_labels_and_binding_resolution(self):
+        rows = bindings()
+        copies = legacy_prometheus_rules()
+        info = ('container_name_info{id="/docker/example",name="leafy-backend"}', "1x90")
+        cases = [
+            ("HighCpuUsage", "backend", {"name": "leafy-backend"}, [
+                ('container_cpu_usage_seconds_total{id="/docker/example",cpu="total"}', "0+5x90"), info]),
+            ("HighMemoryUsage", "backend", {"name": "leafy-backend"}, [
+                ('container_memory_working_set_bytes{id="/docker/example"}', "95x90"),
+                ('container_spec_memory_limit_bytes{id="/docker/example"}', "100x90"), info]),
+            ("ContainerRestarted", "backend", {"name": "leafy-backend"}, [
+                ('aiops_docker_container_restarts_total{name="leafy-backend"}', "0+1x90")]),
+            ("HighNetworkReceive", "minio", {"name": "leafy-minio"}, [
+                ('container_network_receive_bytes_total{id="/docker/example",interface="eth0",name="leafy-minio"}', "0+60000000x90")]),
+            ("HighNetworkReceive", "docker-vm", {}, [
+                ('container_network_receive_bytes_total{id="/",interface="eth0",job="cadvisor",instance="cadvisor:8080"}', "0+60000000x90")]),
+            ("HighNginxRequestRate", "frontend", {}, [
+                ('nginx_http_requests_total{job="nginx-exporter",instance="nginx-exporter:9113"}', "0+200x90")]),
+            ("HighPostgresConnections", "db", {"datname": "leafy"}, [
+                ('pg_stat_activity_count{job="postgres-exporter",instance="postgres-exporter:9187",datname="leafy"}', "41x90")]),
+        ]
+        for alert, service, carried_labels, series in cases:
+            with self.subTest(alert=alert, service=service):
+                rule = copies[alert]
+                host = service == "docker-vm"
+                target = service if host else "leafy-" + service
+                labels = {**carried_labels, **{k: rule["labels"][k] for k in ("severity", "category")},
+                          "site": "allinone", "source": "allinone-compose", "service": service,
+                          "runtime": "host" if host else "container", "target": target}
+                annotations = {**rule["annotations"], "container": "unknown (host-level)" if host else target}
+                self.promtool(rule, [{
+                    "interval": "5s",
+                    "input_series": [{"series": name, "values": values} for name, values in series],
+                    "alert_rule_test": [{"eval_time": "6m", "alertname": alert,
+                                         "exp_alerts": [{"exp_labels": labels, "exp_annotations": annotations}]}],
+                }])
+                identity, _, status = resolve_identity(labels, annotations, rows)
+                self.assertEqual((identity.target, status), (target, "source_unmapped" if host else "resolved"))
+                for extras in ({"id": "/docker/" + "a" * 64}, {"target": "leafy-unmapped"}):
+                    self.assertNotEqual(resolve_identity({**labels, **extras}, annotations, rows)[2], "resolved")
 
     def test_native_cpu_without_traffic_fires_only_when_requests_flat(self):
         r = next(x for x in rules("prometheus") if x["alert"] == "CpuSaturationWithoutTraffic" and x["labels"]["target"] == "leafy-backend")

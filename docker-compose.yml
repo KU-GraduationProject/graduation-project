@@ -42,6 +42,8 @@ services:
   frontend:
     image: gicks/ai-ops-leafy-frontend:${FRONTEND_TAG:-latest}
     container_name: leafy-frontend
+    labels:
+      aiops.site: allinone
     ports:
       # 공개 노출 금지. 기본은 이 PC에서만 접속.
       # Windows 데모에서는 .env 에 LEAFY_BIND_IP=<Tailscale IP> 를 넣는다.
@@ -70,13 +72,15 @@ services:
       options:
         fluentd-address: "localhost:24224"
         tag: "frontend"
-        labels: "com.docker.compose.service"   # canonical service identity (#6)
+        labels: "com.docker.compose.service,aiops.site"
         # 데몬 재시작 시 fluentd보다 먼저 뜨면 동기 모드는 시작 자체에 실패한다. 연결을 백그라운드에서 재시도한다.
         fluentd-async: "true"
 
   backend:
     image: gicks/ai-ops-leafy-backend:${BACKEND_TAG:-latest}
     container_name: leafy-backend
+    labels:
+      aiops.site: allinone
     mem_limit: 512m          # ← 추가
     memswap_limit: 512m      # ← 추가 (swap 비활성화, 순수 메모리만)
     environment:
@@ -130,12 +134,14 @@ services:
       options:
         fluentd-address: "localhost:24224"
         tag: "backend"
-        labels: "com.docker.compose.service"   # canonical service identity (#6)
+        labels: "com.docker.compose.service,aiops.site"
         fluentd-async: "true"
 
   db:
     image: postgres:16
     container_name: leafy-db
+    labels:
+      aiops.site: allinone
     environment:
       POSTGRES_DB: leafy
       POSTGRES_USER: leafy
@@ -169,13 +175,15 @@ services:
       options:
         fluentd-address: "localhost:24224"
         tag: "leafy-db"
-        labels: "com.docker.compose.service"   # canonical service identity (#6)
+        labels: "com.docker.compose.service,aiops.site"
         fluentd-async: "true"
 
   minio:
     # 공식 이미지(quay.io·도커허브)와 바이너리 배포가 모두 중단되어, 같은 릴리스를 소스에서 빌드해 올린 것 (amd64·arm64)
     image: gicks/minio:RELEASE.2025-09-07T16-13-09Z
     container_name: leafy-minio
+    labels:
+      aiops.site: allinone
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${STORAGE_ACCESS_KEY:?STORAGE_ACCESS_KEY 를 .env 에 설정}
@@ -200,7 +208,7 @@ services:
       options:
         fluentd-address: "localhost:24224"
         tag: "minio"
-        labels: "com.docker.compose.service"   # canonical service identity (#6)
+        labels: "com.docker.compose.service,aiops.site"
         fluentd-async: "true"
 
   # ════════════════════════════════════════════
@@ -292,7 +300,8 @@ services:
     container_name: prometheus
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
-      - ./monitoring/prometheus/rules:/etc/prometheus/rules
+      - ./monitoring/prometheus/rules-allinone/alert.rules.yml:/etc/prometheus/rules/alert.rules.yml:ro
+      - ./monitoring/prometheus/rules/v2-allinone.rules.yml:/etc/prometheus/rules/v2-allinone.rules.yml:ro
       - prometheus_data:/prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
@@ -375,6 +384,8 @@ services:
   pipeline:
     build: ./aiops/pipeline
     container_name: aiops-pipeline
+    env_file:
+      - ./aiops/policy/observation-bindings.allinone.env
     environment:
       # RCA LLM: ollama(기본, --profile ollama 와 함께) | gemini. Gemini 키는 이 서비스에만 전달한다.
       LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
@@ -394,9 +405,6 @@ services:
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       # Remediation /notify 및 /action 서명 공유키 (remediation 과 같은 값). 미설정이면 전달 생략.
       REMEDIATION_API_KEY: ${REMEDIATION_API_KEY:-}
-      # 관측 바인딩(JSON 배열). 경보의 site/target을 검증된 로그·지표 범위로 연결한다. 미설정이면 [] = source 미확인 RCA.
-      # 예제: deploy/aiops-pc/observation-bindings.remote.example.json (.env 에는 한 줄 JSON을 작은따옴표로 감싼다)
-      OBSERVATION_BINDINGS: ${OBSERVATION_BINDINGS:-[]}
       # P3: Loki 규칙과 같은 Allowlist 정책을 LLM Network Context 가 읽어 일관성 유지
       ALLOWLIST_PATH: /app/config/allowlist.yml
     ports:

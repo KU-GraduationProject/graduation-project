@@ -1,13 +1,14 @@
-"""Generate scenario-v2 rules for the default all-in-one docker-compose.yml.
+"""Generate rules and observation bindings for the default all-in-one Compose stack.
 
 Inputs are repository files only (compose container names, zeek observer config,
 Prometheus scrape job, shared allowlist). No network, daemon or reload.
-  python tools/rulepack/generate_v2_allinone.py          # write the two rule files
+  python tools/rulepack/generate_v2_allinone.py          # write the generated files
   python tools/rulepack/generate_v2_allinone.py --check  # exit 1 if they are stale
 """
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import sys
 
@@ -23,8 +24,13 @@ ROOT = Path(__file__).resolve().parents[2]
 # drop the alerts that the all-in-one rules replace, so one event alerts once.
 OUTPUTS = {"loki": ROOT / "monitoring/loki/rules-allinone/fake/v2-allinone.rules.yml",
            "legacy": ROOT / "monitoring/loki/rules-allinone/fake/legacy.rules.yml",
-           "prometheus": ROOT / "monitoring/prometheus/rules/v2-allinone.rules.yml"}
+           "prometheus": ROOT / "monitoring/prometheus/rules/v2-allinone.rules.yml",
+           "prometheus_legacy": ROOT / "monitoring/prometheus/rules-allinone/alert.rules.yml",
+           "bindings": ROOT / "aiops/policy/observation-bindings.allinone.env"}
 LEGACY = ("monitoring/loki/rules/fake/security-rules.yml", "monitoring/loki/rules/fake/network-allowlist.yml")
+PROMETHEUS_SOURCE = "monitoring/prometheus/rules/alert.rules.yml"
+PROMETHEUS_TARGETS = {"HighCpuUsage": None, "HighMemoryUsage": None, "ContainerRestarted": None,
+                      "HighNetworkReceive": None, "HighNginxRequestRate": "frontend", "HighPostgresConnections": "db"}
 # replaced alert -> replacement (same event, one alert)
 REPLACED = {"VulnerabilityScanningDetected": "V2ReconScan (same 4xx >50/1m, scoped to leafy-frontend)",
             "PathTraversalAttempt": "PathTraversalAttempt (all-in-one: real traversal only; /.git /.env probes -> V2ReconScan)",
@@ -67,6 +73,47 @@ def legacy_copy(root=ROOT):
     return HEADER + note + yaml.safe_dump({"groups": groups}, allow_unicode=True, sort_keys=False)
 
 
+def prometheus_legacy_copy(targets, root=ROOT):
+    document = yaml.safe_load((root / PROMETHEUS_SOURCE).read_text())
+    rules = [rule for group in document["groups"] for rule in group["rules"]]
+    if sorted(rule["alert"] for rule in rules) != sorted(PROMETHEUS_TARGETS):
+        raise ValueError("review the all-in-one identity labels for the current Prometheus alerts")
+    for rule in rules:
+        alert = rule["alert"]
+        service = PROMETHEUS_TARGETS[alert]
+        if service is None:
+            service, target = '{{ reReplaceAll "^leafy-" "" $labels.name }}', "{{ $labels.name }}"
+        else:
+            target = targets[service]
+        runtime = "container"
+        if alert == "HighNetworkReceive":
+            # The original macOS fallback measures the Docker VM's root cgroup.
+            host = '{{ if eq $labels.id "/" }}'
+            service = host + "docker-vm{{ else }}" + service + "{{ end }}"
+            target = host + "docker-vm{{ else }}" + target + "{{ end }}"
+            runtime = host + "host{{ else }}container{{ end }}"
+        # Exporter scrape identities and transient cgroup IDs are not observation identities.
+        rule["labels"].update(site=v2.ALLINONE["site"], source=v2.ALLINONE["source"],
+                              service=service, runtime=runtime, target=target, id="", job="", instance="")
+    return HEADER + "# 원본: " + PROMETHEUS_SOURCE + "\n" + yaml.safe_dump(
+        document, allow_unicode=True, sort_keys=False)
+
+
+def observation_bindings_env(targets):
+    rows = []
+    for service, target in targets.items():
+        identity = {"site": v2.ALLINONE["site"], "source": v2.ALLINONE["source"],
+                    "service": service, "runtime": "container", "target": target}
+        rows.append({"identity": identity, "match": {"site": identity["site"], "target": target},
+                     "logs": {"site": identity["site"], "service": service,
+                              "runtime": identity["runtime"], "container_name": target}})
+    # Compose resolves the second assignment from the project environment first,
+    # then falls back to the literal JSON parsed by the first assignment.
+    return (HEADER + "# 값 우선순위: 셸, 프로젝트 .env, 아래 기본값\n"
+            + "OBSERVATION_BINDINGS='" + json.dumps(rows, separators=(",", ":")) + "'\n"
+            + "OBSERVATION_BINDINGS=${OBSERVATION_BINDINGS}\n")
+
+
 def render(config, allowlist):
     logs, prom, excluded = v2.build_allinone(config, allowlist)
     note = "".join("# 제외: " + e + "\n" for e in excluded)
@@ -76,6 +123,8 @@ def render(config, allowlist):
                                               allow_unicode=True, sort_keys=False),
         "prometheus": HEADER + note + yaml.safe_dump({"groups": [{"name": "scenario-v2-allinone-metrics", "interval": "5s", "rules": prom}]},
                                                     allow_unicode=True, sort_keys=False),
+        "prometheus_legacy": prometheus_legacy_copy(config["targets"]),
+        "bindings": observation_bindings_env(config["targets"]),
     }
 
 
