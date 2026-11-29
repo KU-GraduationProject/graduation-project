@@ -401,7 +401,7 @@ SCENARIO_REGISTRY_V2 = [
         "pair": ["s1_b_recon_scan"],
     },
     # 2차 B군 — 주입·정리 구현 (batch 5). 설계는 docs/scenarios-v2/BATCH2_DEFERRED.md.
-    # 관측 경로가 생긴 것부터 구현한다. F2-e 는 앱 레포 fault-injection 훅 방식으로 별도 진행(#95).
+    # 관측 경로가 생긴 것부터 구현한다. 실행 환경: F2-e 는 scenarios/v2/F2E_RUNTIME.md.
     {
         "id": "s1_d_file_scrape",
         "label": "파일 경로 남용 (/files/ 대량 다운로드)",
@@ -499,6 +499,22 @@ SCENARIO_REGISTRY_V2 = [
         "attack_id": None,
         "batch": 5,
         "notes": "backend netns 라우트만 변경(거부기 경유 RST), 제3자 호출 없음. 전용 테스트 계정 필요.",
+    },
+    {
+        "id": "f2_e_app_pool_leak",
+        "label": "앱 커넥션 풀 누수",
+        "incident_class": "failure",
+        "threat_level": "high",
+        "expected_action": "RESTART",
+        "expected_action_ideal": "RESTART",
+        "targets": ["leafy-backend"],
+        "module": "v2.f2e_app_pool_leak",
+        "external_tool": None,
+        "evidence": ["metric", "app_log"],
+        "attack_id": None,
+        "batch": 5,
+        "notes": "앱 레포의 fault-injection 프로필 훅(<sha>-fault 이미지)으로 앱 자신의 풀을 고갈시킨다. "
+                 "metric 증거는 분리 구성에서 backend Actuator 9090 수집(leafy-backend 대상 파일)이 선행.",
     },
 ]
 

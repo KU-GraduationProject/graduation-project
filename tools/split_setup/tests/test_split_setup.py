@@ -92,6 +92,23 @@ class SplitSetupTests(unittest.TestCase):
             if job != setup.TELEMETRY_JOB:
                 self.assertFalse(jobs[job].get("honor_labels", False), job)
 
+    def test_backend_actuator_target_labels_resolve_to_backend_binding(self):
+        # F2-e: hikaricp_* 는 leafy-backend job 으로 들어온다. 대상 라벨 = 바인딩 identity(source 제외).
+        from identity import resolve_identity
+        self.leafy()
+        self.aiops()
+        rows = yaml.safe_load((self.dir / "aiops/leafy-backend.yml").read_text())
+        self.assertEqual(rows, [{"targets": ["100.64.0.2:9090"],
+                                 "labels": {"site": SITE, "service": "backend", "runtime": "container",
+                                            "target": "leafy-backend"}}])
+        observations = parse_bindings(self.env(self.dir / "aiops/aiops.env")["OBSERVATION_BINDINGS"].strip("'"))
+        labels = {"alertname": "x", "pool": "HikariPool-1", **rows[0]["labels"]}
+        ident, binding, status = resolve_identity(labels, {}, observations)
+        self.assertEqual((status, ident.target, ident.source), ("resolved", "leafy-backend", binding.identity.source))
+        # job/instance 를 경보에 남기면 telemetry 바인딩과 충돌한다 → 룰이 빼야 한다.
+        kept = {**labels, "job": "leafy-backend", "instance": "100.64.0.2:9090"}
+        self.assertNotEqual(resolve_identity(kept, {}, observations)[2], "resolved")
+
     def test_hmac_key_created_once_and_never_printed_or_overwritten(self):
         self.leafy()
         key = self.dir / "agent/secrets/agent_hmac_key.txt"

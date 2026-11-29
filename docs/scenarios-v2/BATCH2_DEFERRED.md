@@ -28,6 +28,7 @@
 - **안전 위험:** 셸 명령은 읽기 전용 무해 명령만. 일회용 컨테이너는 --rm + 워치독 제거.
 
 ## F2-e — 앱 커넥션 풀 누수
+> **구현됨(2차 B군):** 아래 초안 (a) 방식. 앱 레포에 `fault-injection` 프로필 전용 훅(`faultpool`)을 넣고 `-PwithFault` 빌드(`<sha>-fault` 이미지)에만 포함한다. 실행 중 JVM 에 에이전트를 붙이는 (b) 방식은 만들었다가 쓰지 않기로 했다. 조사·검증·배포 절차는 [F2E_RUNTIME.md](../../scenarios/v2/F2E_RUNTIME.md).
 - **장애:** 앱 코드가 커넥션을 반납하지 않아 **HikariCP 풀**이 고갈된다(DB 서버 한도가 아니라 앱 풀 — F2-c 와 구분).
 - **필요한 관측:** HikariCP 메트릭(`hikaricp_connections_active/pending`, `..._timeout_total`)을 actuator/prometheus 로 노출·수집. 현재 수집 여부 미확인.
 - **주입 초안:** (a) dev 프로파일 전용 테스트 훅(커넥션 N개 빌리고 안 돌려주는 엔드포인트) — 앱 수정 필요, 또는 (b) JVM 에이전트로 반납 지연. 둘 다 앱/이미지 변경이 필요해 별도 이슈.

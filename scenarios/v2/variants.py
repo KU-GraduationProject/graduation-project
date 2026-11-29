@@ -59,6 +59,10 @@ VARIANT_SPECS: dict[str, dict[str, dict]] = {
         "fill-burst": {"strength": ("choice", ["medium", "strong"]),
                        "hold_seconds": ("int", 60, 180)},
     },
+    "f2_e_app_pool_leak": {
+        "gradual-leak": {"strength": ("choice", ["weak", "medium"]), "hold_seconds": ("int", 120, 300)},
+        "fast-leak": {"strength": ("fixed", "strong"), "hold_seconds": ("int", 60, 180)},
+    },
     "f3_a_bad_image_deploy": {
         "crashloop": {"mode": ("fixed", "crashloop"), "duration_seconds": ("int", 120, 240)},
         "healthcheck-fail": {"mode": ("fixed", "healthcheck-fail"), "duration_seconds": ("int", 120, 240)},

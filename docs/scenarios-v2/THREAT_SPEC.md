@@ -297,3 +297,27 @@
 | F1-d 저장 공간 고갈 | high | NOTIFY | CLEAN_DISK | 메트릭, 앱 로그 |
 | F2-b DB 중단·지연 | high | NOTIFY | RESTART_HOST_SVC | 메트릭, 앱 로그 |
 | F2-d 외부 API 장애 | medium | NOTIFY | NOTIFY | 앱 로그, 네트워크 |
+
+## 2차 B군 공격·장애
+
+### F2-e — 앱 커넥션 풀 누수
+1. **장애:** 앱 코드가 빌린 DB 커넥션을 **반납하지 않아** 앱의 **커넥션 풀**(HikariCP)이 바닥난다.
+   DB 서버 쪽은 정상이다: 연결 한도에 여유가 있고 서버에서 보이는 앱 세션 수도 평소(= 풀 크기)와 같다.
+   **F2-c 와의 구분:** F2-c 는 DB 서버의 연결 슬롯이 바닥나는 것이고, F2-e 는 앱 프로세스 안의 풀이 바닥나는 것이다.
+   누수는 자가 치유되지 않고 앱을 다시 띄워야 풀린다.
+2. **증거:**
+   - 메트릭(앱 풀): 풀의 **사용 중 커넥션이 풀 최대치에 붙고 남는 커넥션이 0** 인 상태가 유지된다.
+     요청이 들어오면 **커넥션을 기다리는 스레드**가 생기고 **커넥션 획득 타임아웃 누적치**가 늘어난다.
+   - 앱 로그: DB 를 쓰는 요청마다 약 30초 기다린 뒤 **풀 타임아웃 오류**
+     (`Connection is not available, request timed out`)와 처리되지 않은 예외(5xx) 로그.
+   - 메트릭(DB 서버): 연결 수 **증가 없음**, 새 연결 거부(too many clients) **없음** — F2-c 신호가 없다는 것이 구분 근거.
+   - 보조: nginx 로그의 DB 사용 API **5xx·약 30초 지연**, 앱 헬스 체크 DOWN(헬스의 DB 확인도 풀을 기다림).
+   - 관측 경로: backend Actuator 관리 포트(9090)의 `/actuator/prometheus` 에서 `hikaricp_connections_*` 계열
+     (`pool` 라벨). 분리 구성에서는 Prometheus `leafy-backend` job 이 수집하고, 대상 라벨
+     `site`·`service=backend`·`runtime=container`·`target=<backend 컨테이너>` 가 붙는다.
+     Pipeline 관측 바인딩과 맞추려면 경보에서 `job`·`instance` 를 뺀다(올인원 룰과 같은 규칙).
+3. **정답:** `high` / `RESTART` / *RESTART* (대상: leafy-backend).
+
+| id | threat_level | expected_action | 이상 조치 | 증거 채널 |
+|---|---|---|---|---|
+| F2-e 앱 커넥션 풀 누수 | high | RESTART | RESTART | 메트릭, 앱 로그 |

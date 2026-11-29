@@ -113,8 +113,10 @@ def check_env(env, ids, which=None) -> list[tuple[str, str, str]]:
     for f in files:
         if not os.path.exists(os.path.join(cdir, f)):
             out.append(("FAIL", "V2_COMPOSE_FILES", f"{f} 없음 ({cdir})"))
-    if files and len(files) != 4:
-        out.append(("WARN", "V2_COMPOSE_FILES", f"{len(files)}개 — split 은 오버레이 포함 4개"))
+    # split 은 기본 + hostdb·remote-logs·remote-metrics 4개가 최소. scratch(F1-d)·backend-metrics(F2-e) 같은
+    # 추가 오버레이는 그 위에 붙는다.
+    if files and len(files) < 4:
+        out.append(("WARN", "V2_COMPOSE_FILES", f"{len(files)}개 — split 은 오버레이 포함 최소 4개"))
     tg = env.get("V2_TRAFFIC_GEN")
     if tg and not os.path.exists(tg):
         out.append(("FAIL", "V2_TRAFFIC_GEN", f"{tg} 없음"))
