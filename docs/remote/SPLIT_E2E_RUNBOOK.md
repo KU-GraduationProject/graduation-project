@@ -89,6 +89,16 @@ Windows는 `python tools\split_setup\split_setup.py aiops ... --aiops-ip (tailsc
 docker compose -f docker-compose.aiops.yml -f deploy/aiops-pc/remediation-remote.example.yml up -d --build
 ```
 
+**A2-V2. 분리 구성 V2 룰팩 (#93)** — AIOps compose는 `monitoring/{loki,prometheus}/rules-split`의 생성 룰을 마운트한다.
+```bash
+python3 tools/rulepack/generate_v2_split.py --bundle <aiops-bundle.json>   # 룰과 tools/rulepack/profiles/split-<site>.json 생성
+python3 tools/rulepack/generate_v2_split.py --bundle <aiops-bundle.json> --check   # 커밋본과 같은지(rc=0). 다르면 STALE
+```
+- 번들에서는 site/source/컨테이너 이름만 읽는다 (IP·id는 룰에 들어가지 않는다). 호스트 PG 정체성은 `LEAFY_HOST_PG_SOURCE`/`LEAFY_HOST_PG_TARGET`(기본값은 `split_setup.HOST_PG_DEFAULTS`)이며 생성기와 A1이 같은 값을 써야 한다.
+- A1 출력 중 `nginx-exporter.yml`, `postgres-exporter.yml`, `leafy-telemetry.yml`을 `monitoring/prometheus/targets/`로 복사한다 (Git 제외).
+- `aiops.env`의 `LEAFY_HOST_PG_SITE/SOURCE/TARGET`도 `.env`에 넣는다 (Fluentd가 호스트 PG 로그에 site/source/target 라벨을 붙인다. 비우면 붙지 않는다). 재생성 후 fluentd·loki·prometheus를 재시작한다.
+- 한계: Zeek 이벤트의 `observer_instance`가 null이라 Pipeline 네트워크 바인딩은 없다 (경보 정체성은 site/target 매칭). 호스트 PG의 DBConnectionLimit은 F2-c가 BLOCKED라 제외했다. 측정 PC에서 nginx-exporter(9113)·postgres-exporter(9187) 기동과 Tailscale 노출은 선행 확인이 필요하다 (`up{job="nginx-exporter"}`, `up{job="postgres-exporter"}`).
+
 **A3. 연결 확인**
 
 | 확인 | 방법 | 정상 |

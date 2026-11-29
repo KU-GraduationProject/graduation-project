@@ -66,11 +66,12 @@ class SplitSetupTests(unittest.TestCase):
         env = self.env(self.dir / "aiops/aiops.env")
         observations = parse_bindings(env["OBSERVATION_BINDINGS"].strip("'"))
         ids = {t.container_id for t in agent.targets.values()}
+        containers = [b for b in observations if b.identity.runtime == "container"]
         self.assertEqual(len(ids), 3)
         self.assertEqual(ids, {b.container.container_id for b in targets})
-        self.assertEqual({"/docker/" + i for i in ids}, {b.metrics["id"] for b in observations})
+        self.assertEqual({"/docker/" + i for i in ids}, {b.metrics["id"] for b in containers})
         self.assertEqual({b.agent_url for b in targets}, {URL})
-        self.assertEqual({b.identity.source for b in observations}, {agent.source})
+        self.assertEqual({b.identity.source for b in containers}, {agent.source})
         self.assertEqual(env["REMEDIATION_AGENT_URL"], URL)
         self.assertIn("ISOLATE", agent.targets["leafy-backend"].actions)
         self.assertEqual(yaml.safe_load((self.dir / "aiops/leafy-telemetry.yml").read_text()),
@@ -79,6 +80,43 @@ class SplitSetupTests(unittest.TestCase):
         self.assertEqual(telemetry["targets"], {"backend": "leafy-backend", "frontend": "leafy-frontend",
                                                 "minio": "leafy-minio"})
         self.assertEqual(self.env(self.dir / "leafy/leafy.env")["LEAFY_SITE"], SITE)
+
+    def test_host_postgres_binding_env_and_exporter_targets(self):
+        self.leafy()
+        with patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("LEAFY_HOST_PG_")}):
+            self.aiops()
+        env = self.env(self.dir / "aiops/aiops.env")
+        defaults = setup.HOST_PG_DEFAULTS
+        self.assertEqual((env["LEAFY_HOST_PG_SITE"], env["LEAFY_HOST_PG_SOURCE"], env["LEAFY_HOST_PG_TARGET"]),
+                         (SITE, defaults["source"], defaults["target"]))
+        rows = parse_bindings(env["OBSERVATION_BINDINGS"].strip("'"))
+        self.assertEqual(len(rows), 4)
+        host = next(b for b in rows if b.identity.runtime == "host")
+        self.assertEqual(host.identity.to_dict(), {"site": SITE, "source": defaults["source"], "service": "db",
+                                                   "runtime": "host", "target": defaults["target"],
+                                                   "job": "UNKNOWN", "instance": "UNKNOWN", "observer": "UNKNOWN"})
+        self.assertEqual(host.match, {"site": SITE, "target": defaults["target"]})
+        self.assertEqual(host.logs, {"site": SITE, "service": "db", "runtime": "host", "target": defaults["target"]})
+        self.assertEqual((host.metrics, host.network), ({}, {}))
+        nginx = yaml.safe_load((self.dir / "aiops/nginx-exporter.yml").read_text())
+        self.assertEqual(nginx, [{"targets": ["100.64.0.2:9113"], "labels": {
+            "site": SITE, "source": f"{SITE}-docker", "service": "frontend", "runtime": "container",
+            "target": "leafy-frontend"}}])
+        pg = yaml.safe_load((self.dir / "aiops/postgres-exporter.yml").read_text())
+        self.assertEqual(pg, [{"targets": ["100.64.0.2:9187"], "labels": {
+            "site": SITE, "source": defaults["source"], "service": "db", "runtime": "host",
+            "target": defaults["target"]}}])
+
+    def test_host_postgres_identity_from_environment_and_rejects_collisions(self):
+        self.leafy()
+        with patch.dict(os.environ, {"LEAFY_HOST_PG_SOURCE": "fixture-pg-src", "LEAFY_HOST_PG_TARGET": "fixture-pg17"}):
+            self.aiops()
+        env = self.env(self.dir / "aiops/aiops.env")
+        self.assertEqual((env["LEAFY_HOST_PG_SOURCE"], env["LEAFY_HOST_PG_TARGET"]), ("fixture-pg-src", "fixture-pg17"))
+        for bad in ({"LEAFY_HOST_PG_SOURCE": f"{SITE}-docker"}, {"LEAFY_HOST_PG_TARGET": "leafy-backend"},
+                    {"LEAFY_HOST_PG_SOURCE": "stdout"}, {"LEAFY_HOST_PG_TARGET": "bad name"}):
+            with self.subTest(bad=bad), patch.dict(os.environ, bad), self.assertRaises(setup.SetupError):
+                self.aiops()
 
     def test_hmac_key_created_once_and_never_printed_or_overwritten(self):
         self.leafy()

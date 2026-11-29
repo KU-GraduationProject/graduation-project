@@ -41,9 +41,12 @@ module Fluent::Plugin
       out["_lbl_service"] = @service
       out["_lbl_runtime"] = @runtime
       %w[_lbl_site _lbl_observation_source _lbl_target].each { |key| out.delete(key) }
-      out["_lbl_site"] = @site if @site
-      out["_lbl_observation_source"] = @observation_source if @observation_source
-      out["_lbl_target"] = @target if @target
+      # 빈 문자열은 설정 없음과 같다. site/source/target은 셋 다 있을 때만 붙는다 (일부만 있으면 출처가 모호하다).
+      if [@site, @observation_source, @target].none? { |v| v.nil? || v.empty? }
+        out["_lbl_site"] = @site
+        out["_lbl_observation_source"] = @observation_source
+        out["_lbl_target"] = @target
+      end
       # Fluent Bit이 JSON 파싱에 실패하면 {"log": 원문}으로 온다
       out["_lbl_log_format"] = has_timestamp ? "json" : "text"
       [log_time || time, out]

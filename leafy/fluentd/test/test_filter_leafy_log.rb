@@ -1,9 +1,8 @@
 # plugins/filter_leafy_docker_log.rb, filter_leafy_postgres_log.rb 단위 테스트
 #
-# 실행 (저장소 루트, Fluentd 이미지 안에서):
-#   docker build -t leafy-fluentd-test leafy/fluentd
-#   docker run --rm -v "$PWD/leafy/fluentd/test:/test:ro" --entrypoint ruby leafy-fluentd-test \
-#     -I/fluentd/plugins /test/test_filter_leafy_log.rb
+# 실행 (저장소 루트). Fluentd 런타임 이미지에는 fluent/test가 없어 ruby 이미지에 gem을 설치해 돌린다:
+#   docker run --rm -v "$PWD/leafy/fluentd/plugins:/plugins:ro" -v "$PWD/leafy/fluentd/test:/test:ro" ruby:3.2 \
+#     sh -c 'gem install fluentd:1.17.1 test-unit --no-document >/dev/null 2>&1; ruby -I/plugins /test/test_filter_leafy_log.rb'
 
 require "test/unit"
 require "fluent/test"
@@ -223,6 +222,24 @@ class LeafyPostgresLogFilterTest < Test::Unit::TestCase
     assert_equal "text", rec["_lbl_log_format"]
     assert_equal "{\"timestamp\":\"2026-10-23 14:0", rec["log"]
     assert_false rec.key?("log_time_parse_error")
+  end
+
+  test "빈 site/source/target 설정은 라벨을 붙이지 않는다 (올인원과 같은 출력)" do
+    [
+      "site \"\"\nobservation_source \"\"\ntarget \"\"\n",
+      "site fixture-gc\nobservation_source \"\"\ntarget \"\"\n",
+      "site \"\"\nobservation_source fixture-host-pg\ntarget fixture-pg17\n",
+      "site fixture-gc\nobservation_source fixture-host-pg\n",
+      ""
+    ].each do |extra|
+      d = Fluent::Test::Driver::Filter.new(Fluent::Plugin::LeafyPostgresLogFilter).configure(CONF + "\n" + extra)
+      d.run(default_tag: "postgresql.jsonlog") do
+        d.feed(event_time("2026-10-23 05:01:02 UTC"), {"timestamp" => "2026-10-23 14:01:02 KST",
+               "_lbl_site" => "spoof", "_lbl_target" => "spoof", "_lbl_observation_source" => "spoof"})
+      end
+      rec = d.filtered.first[1]
+      assert_equal %w[_lbl_log_format _lbl_runtime _lbl_service], rec.keys.grep(/\A_lbl_/).sort, extra
+    end
   end
 end
 
