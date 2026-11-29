@@ -97,7 +97,7 @@ class RemoteDeploymentFlowTests(unittest.TestCase):
         self.service.config = AgentConfig.model_validate(settings)
         rid = self.propose().json()["remediation_id"]
 
-        def process(client, rules, before, action, parent_id, expiry, *, on_result):
+        def process(client, rules, before, action, parent_id, expiry, *, on_result, **kwargs):
             self.assertEqual((action, parent_id), ("RECREATE", fixture.NEW))
             self.assertEqual(self.ledger.get(rid, target)["execution"]["after"]["container_id"], fixture.NEW)
             on_result({"name": rules[0].name, "status": "BLOCKED", "detail": "fixture_namespace_unavailable"})

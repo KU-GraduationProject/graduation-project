@@ -117,6 +117,40 @@ class SplitSetupTests(unittest.TestCase):
                 self.leafy("--agent-dependency", value)
         self.assertFalse((self.dir / "agent/allowlist.yml").exists())
 
+    def test_casefold_name_collisions_do_not_overwrite_leafy_outputs(self):
+        written, _, _, _ = self.leafy()
+        before = {path: path.read_bytes() for path in written}
+        backend_alias = "LEAFY-Backend"
+        self.rows[backend_alias] = inspect_row("frontend", 2)
+        self.rows[backend_alias]["Name"] = "/" + backend_alias
+        for i, name in enumerate(("leafy-enrich", "LEAFY-Enrich"), start=4):
+            self.rows[name] = inspect_row("enrich", i)
+            self.rows[name]["Name"] = "/" + name
+
+        cases = [
+            ("--container", "frontend=" + backend_alias),
+            ("--agent-dependency", backend_alias + "=restart,restart"),
+            ("--agent-dependency", "leafy-enrich=restart,restart",
+             "--agent-dependency", "LEAFY-Enrich=restart,restart"),
+        ]
+        for options in cases:
+            with self.subTest(options=options), self.assertRaisesRegex(setup.SetupError, "이름 충돌"):
+                self.leafy("--force", *options)
+        self.assertEqual({path: path.read_bytes() for path in written}, before)
+
+    def test_casefold_direct_name_collision_does_not_overwrite_aiops_outputs(self):
+        self.leafy()
+        written, _ = self.aiops()
+        before = {path: path.read_bytes() for path in written}
+        bundle_path = self.dir / "leafy/aiops-bundle.json"
+        bundle = json.loads(bundle_path.read_text())
+        bundle["targets"][1]["name"] = bundle["targets"][0]["name"].upper()
+        bundle_path.write_text(json.dumps(bundle))
+
+        with self.assertRaisesRegex(setup.SetupError, "이름 충돌"):
+            self.aiops()
+        self.assertEqual({path: path.read_bytes() for path in written}, before)
+
     def test_host_postgres_binding_env_and_exporter_targets(self):
         self.leafy()
         with patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("LEAFY_HOST_PG_")}):

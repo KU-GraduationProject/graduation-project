@@ -236,12 +236,18 @@ class DependencyRecoveryTest(unittest.TestCase):
     def test_restart_runs_follow_up_with_durable_parent_success_and_replay_is_read_only(self):
         before = [{"name": "fixture-enricher", "snapshot": {"container_id": "c" * 64}}]
 
-        def process(client, rules, captured, action, parent_id, expiry, *, on_result):
+        def process(client, rules, captured, action, parent_id, expiry, *, primary_verified_at, on_checkpoint, on_result):
             self.assertIs(client, self.fake)
             self.assertEqual((action, parent_id, captured), ("RESTART", CID, before))
             persisted = self.ledger.get("r1", TARGET)
             self.assertEqual(persisted["state"], "EXECUTING")
             self.assertEqual(persisted["execution"]["status"], "SUCCESS")
+            self.assertEqual(primary_verified_at, persisted["verified_at"])
+            on_checkpoint({"name": rules[0].name, "status": "UNKNOWN",
+                           "retained": {"planned_name": "fixture-retained"}})
+            self.assertEqual(self.ledger.get("r1", TARGET)["evidence"]["dependency_recovery"]["results"],
+                             [{"name": rules[0].name, "status": "UNKNOWN",
+                               "retained": {"planned_name": "fixture-retained"}}])
             on_result({"name": rules[0].name, "status": "SUCCESS"})
             self.assertEqual(self.ledger.get("r1", TARGET)["evidence"]["dependency_recovery"]["results"],
                              [{"name": rules[0].name, "status": "SUCCESS"}])
@@ -257,7 +263,8 @@ class DependencyRecoveryTest(unittest.TestCase):
         apply.assert_called_once()
 
     def test_uncertain_observer_outcome_retains_lease_and_controller_does_not_report_recovery(self):
-        def process(*args, on_result):
+        def process(*args, on_result, **kwargs):
+            on_result({"name": "fixture-enricher", "status": "SUCCESS"})
             on_result({"name": "fixture-enricher", "status": "UNKNOWN", "detail": "test_interruption"})
 
         with patch("agent.service.capture_dependencies", return_value=[]), \

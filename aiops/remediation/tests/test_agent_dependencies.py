@@ -14,6 +14,11 @@ PROJECT = "com.docker.compose.project"
 SERVICE = "com.docker.compose.service"
 OBS_LABELS = {PROJECT: "observer-project", SERVICE: "capture"}
 ENRICH_LABELS = {PROJECT: "observer-project", SERVICE: "enrich"}
+ORIGINAL_START = "1970-01-01T00:00:01.000000000Z"
+BEFORE_BACKEND = "1970-01-01T00:00:09.000000000Z"
+AFTER_BACKEND = "1970-01-01T00:00:10.000000001Z"
+RESTARTED = "1970-01-01T00:00:11.000000000Z"
+LOG_CONFIG = {"Type": "json-file", "Config": {"max-size": "32m", "max-file": "3"}}
 PARENT_LABELS = {PROJECT: "backend-project", SERVICE: "backend"}
 DEPS = [
     {"name": "capture", "image_id": IMAGE, "labels": OBS_LABELS,
@@ -35,8 +40,9 @@ class FakeContainer:
         self.attrs = {"Id": uid, "Name": "/" + name, "Image": IMAGE,
                       "Config": {"Labels": labels, "Env": ["EXAMPLE=fixture"], "Cmd": ["inspect-only"]},
                       "HostConfig": {"NetworkMode": mode, "CapAdd": ["NET_ADMIN", "NET_RAW"],
-                                     "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
-                      "State": {"Running": running, "StartedAt": "old"}, "Mounts": []}
+                                     "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+                                     "LogConfig": deepcopy(LOG_CONFIG)},
+                      "State": {"Running": running, "StartedAt": ORIGINAL_START}, "Mounts": []}
 
     def reload(self):
         return None
@@ -47,7 +53,7 @@ class FakeContainer:
 
     def restart(self):
         self.docker.writes.append(("restart", self.id))
-        self.attrs["State"]["StartedAt"] = "fresh"
+        self.attrs["State"]["StartedAt"] = RESTARTED
         self.attrs["State"]["Running"] = True
 
     def update(self, restart_policy):
@@ -65,7 +71,7 @@ class FakeContainer:
     def start(self):
         self.docker.writes.append(("start", self.id))
         self.attrs["State"]["Running"] = True
-        self.attrs["State"]["StartedAt"] = "fresh"
+        self.attrs["State"]["StartedAt"] = RESTARTED
 
     def remove(self, v):
         self.docker.writes.append(("remove", self.id, v))
@@ -81,6 +87,7 @@ class FakeDocker:
         self.add("capture", OBSERVER, OBS_LABELS, "container:backend")
         self.add("enrich", ENRICHER, ENRICH_LABELS)
         self.recreated_ns = 22
+        self.recreated_log_config = None
 
     def add(self, *args, **kwargs):
         container = FakeContainer(self, *args, **kwargs)
@@ -96,6 +103,9 @@ class FakeDocker:
         obj = self.add(name, REPLACEMENT, labels, network_mode, self.recreated_ns, running=False)
         obj.attrs["Mounts"] = deepcopy(self.get(OBSERVER).attrs["Mounts"])
         self.created_mounts = mounts
+        self.created_log_config = kwargs.get("log_config")
+        obj.attrs["HostConfig"]["LogConfig"] = deepcopy(
+            self.recreated_log_config or self.created_log_config or LOG_CONFIG)
         return obj
 
     def replace_parent(self):
@@ -112,10 +122,12 @@ class AgentDependenciesTests(unittest.TestCase):
     def before(self):
         return capture_dependencies(self.docker, self.rules, OLD)
 
-    def apply(self, before, action="RESTART", parent=OLD, expires=100, on_result=None):
+    def apply(self, before, action="RESTART", parent=OLD, expires=100, on_result=None,
+              on_checkpoint=None, monotonic=lambda: 20):
         return apply_dependencies(self.docker, self.rules, before, action, parent, expires,
+                                  primary_verified_at=10, on_checkpoint=on_checkpoint,
                                   on_result=on_result, clock=lambda: 10,
-                                  monotonic=lambda: 20, sleep=lambda _: None)
+                                  monotonic=monotonic, sleep=lambda _: None)
 
     def test_config_empty_by_default_and_rejects_nonunique_targets(self):
         self.assertEqual(AgentConfig(controller_id="pc1").dependencies, {})
@@ -181,7 +193,7 @@ class AgentDependenciesTests(unittest.TestCase):
 
     def test_unconfigured_and_disallowed_dependency_options_make_no_changes(self):
         self.assertEqual(capture_dependencies(self.docker, [], OLD), [])
-        self.assertEqual(apply_dependencies(self.docker, [], [], "RESTART", OLD, 100), [])
+        self.assertEqual(apply_dependencies(self.docker, [], [], "RESTART", OLD, 100, primary_verified_at=10), [])
         self.docker.get(OBSERVER).attrs["HostConfig"]["Privileged"] = True
         before = self.before()
         self.docker.replace_parent()
@@ -212,7 +224,7 @@ class AgentDependenciesTests(unittest.TestCase):
 
     def test_generation_change_before_restart_prevents_duplicate_restart(self):
         before = self.before()
-        self.docker.get(ENRICHER).attrs["State"]["StartedAt"] = "external-restart"
+        self.docker.get(ENRICHER).attrs["State"]["StartedAt"] = AFTER_BACKEND
         result = self.apply(before)
         self.assertEqual([r["status"] for r in result], ["SUCCESS", "SUCCESS"])
         self.assertFalse(self.docker.writes)
@@ -223,4 +235,125 @@ class AgentDependenciesTests(unittest.TestCase):
             raise OSError("ledger unavailable")
         with self.assertRaises(OSError):
             self.apply(before, on_result=unavailable)
+        self.assertFalse(self.docker.writes)
+
+
+    def test_recreation_preserves_nondefault_log_config_without_recording_options(self):
+        config = {"Type": "fluentd", "Config": {"fluentd-address": "fixture:24224", "tag": "fixture.observer"}}
+        self.docker.get(OBSERVER).attrs["HostConfig"]["LogConfig"] = config
+        before = self.before()
+        self.docker.replace_parent()
+        results = self.apply(before, "RECREATE", NEW)
+        self.assertEqual(results[0]["status"], "SUCCESS")
+        self.assertEqual(self.docker.created_log_config, config)
+        self.assertNotIn("fixture:24224", str(results))
+
+    def test_unsupported_log_config_fails_before_old_container_changes(self):
+        for value in (None, {"Type": "custom-plugin", "Config": {}},
+                      {"Type": "json-file", "Config": {"max-size": 32}},
+                      {"Type": "json-file", "Config": {}, "Unknown": True}):
+            with self.subTest(value=value):
+                self.docker = FakeDocker()
+                self.docker.get(OBSERVER).attrs["HostConfig"]["LogConfig"] = value
+                before = self.before()
+                self.docker.replace_parent()
+                self.assertEqual(self.apply(before, "RECREATE", NEW)[0]["detail"],
+                                 "unsupported_dependency_log_config")
+                self.assertFalse(self.docker.writes)
+
+    def test_mismatched_logging_after_creation_prevents_start_and_old_removal(self):
+        before = self.before()
+        self.docker.replace_parent()
+        self.docker.recreated_log_config = {"Type": "local", "Config": {}}
+        results = self.apply(before, "RECREATE", NEW)
+        self.assertEqual(results[0]["status"], "UNKNOWN")
+        self.assertEqual(results[0]["detail"], "new_dependency_log_config_unconfirmed")
+        self.assertNotIn(("start", REPLACEMENT), self.docker.writes)
+        self.assertNotIn(("remove", OBSERVER, False), self.docker.writes)
+
+    def test_retirement_plan_persisted_before_rename_and_stop_failure_keeps_confirmed_rename(self):
+        before = self.before()
+        self.docker.replace_parent()
+        checkpoints = []
+
+        def checkpoint(item):
+            checkpoints.append((deepcopy(item["retained"]), list(self.docker.writes)))
+
+        def failed_stop():
+            raise OSError("fixture stop failed")
+
+        self.docker.get(OBSERVER).stop = failed_stop
+        results = self.apply(before, "RECREATE", NEW, on_checkpoint=checkpoint)
+        planned, writes = checkpoints[0]
+        self.assertEqual(writes, [])
+        self.assertEqual(planned["container_id"], OBSERVER)
+        self.assertEqual(planned["planned_name"], "capture--retained-" + OBSERVER[:12])
+        self.assertFalse(planned["rename_verified"])
+        self.assertFalse(planned["stop_verified"])
+        self.assertEqual(results[0]["status"], "UNKNOWN")
+        self.assertTrue(results[0]["retained"]["rename_verified"])
+        self.assertFalse(results[0]["retained"]["stop_verified"])
+
+    def test_retirement_checkpoint_failure_halts_before_docker_changes(self):
+        before = self.before()
+        self.docker.replace_parent()
+
+        def unavailable(_):
+            raise OSError("ledger unavailable")
+
+        with self.assertRaises(OSError):
+            self.apply(before, "RECREATE", NEW, on_checkpoint=unavailable)
+        self.assertFalse(self.docker.writes)
+
+    def test_enricher_restart_before_backend_completion_does_not_count(self):
+        before = self.before()
+        self.docker.get(ENRICHER).attrs["State"]["StartedAt"] = BEFORE_BACKEND
+        result = self.apply(before)
+        self.assertEqual(result[1]["detail"], "dependency_restarted")
+        self.assertEqual(self.docker.writes, [("restart", ENRICHER)])
+
+    def test_enricher_restart_verification_rejects_unproven_generation(self):
+        before = self.before()
+        enricher = self.docker.get(ENRICHER)
+
+        def unconfirmed():
+            self.docker.writes.append(("restart", ENRICHER))
+            enricher.attrs["State"]["StartedAt"] = BEFORE_BACKEND
+
+        enricher.restart = unconfirmed
+        result = self.apply(before)
+        self.assertEqual(result[1]["status"], "UNKNOWN")
+        self.assertEqual(result[1]["detail"], "dependency_restart_unconfirmed")
+
+    def test_final_namespace_check_fails_closed_when_enricher_step_races(self):
+        before = self.before()
+        enricher = self.docker.get(ENRICHER)
+        restart = enricher.restart
+
+        def race():
+            restart()
+            self.docker.get(OLD).ns = 77
+
+        enricher.restart = race
+        reported = []
+        result = self.apply(before, on_result=lambda item: reported.append(deepcopy(item)))
+        self.assertEqual(result[0]["status"], "UNKNOWN")
+        self.assertEqual(result[0]["detail"], "dependency_final_namespace_unconfirmed")
+        self.assertEqual(reported[-1], result[0])
+        self.assertEqual(self.docker.writes, [("restart", ENRICHER)])
+
+    def test_late_successful_docker_response_is_not_accepted(self):
+        before = self.before()
+        observer = self.docker.get(OBSERVER)
+        exec_run = observer.exec_run
+        now = [20]
+
+        def late(command):
+            now[0] += self.rules[0].verify_timeout_seconds + 1
+            return exec_run(command)
+
+        observer.exec_run = late
+        result = self.apply(before, monotonic=lambda: now[0])
+        self.assertEqual(result[0]["status"], "BLOCKED")
+        self.assertEqual(result[0]["detail"], "dependency_namespace_unconfirmed")
         self.assertFalse(self.docker.writes)

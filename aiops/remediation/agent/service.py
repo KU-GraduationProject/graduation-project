@@ -1,4 +1,5 @@
 """Execution boundary. Auth is checked by API; authorization is checked here too."""
+from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import logging
@@ -380,7 +381,14 @@ class AgentService:
             return True
 
         def persist_result(item):
-            progress["results"].append(item)
+            results = progress["results"]
+            evidence = deepcopy(item)
+            for index, entry in enumerate(results):
+                if entry["name"] == evidence["name"]:
+                    results[index] = evidence
+                    break
+            else:
+                results.append(evidence)
             self.ledger.save(record)
 
         progress["status"] = "EXECUTING"
@@ -389,7 +397,8 @@ class AgentService:
         try:
             apply_dependencies(
                 client, rules, progress["before"], primary.action, parent_id, expires_at,
-                on_result=persist_result)
+                primary_verified_at=record["verified_at"],
+                on_checkpoint=persist_result, on_result=persist_result)
         except Exception:
             progress.update(status="UNKNOWN", detail="dependency_recovery_interrupted")
             return False

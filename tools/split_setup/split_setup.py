@@ -134,6 +134,16 @@ def target_from_inspect(info, service, name, site, isolate, preserve):
     }
 
 
+def unique_target_names(names):
+    seen = set()
+    for name in names:
+        folded = name.casefold()
+        if folded in seen:
+            raise SetupError(f"{name}: 직접 대상 컨테이너 이름 충돌")
+        seen.add(folded)
+    return seen
+
+
 def build_bundle(args, inspect=docker_inspect):
     site = check_name(args.site, "site")
     source = check_name(args.source or f"{site}-docker", "source")
@@ -145,6 +155,7 @@ def build_bundle(args, inspect=docker_inspect):
         if service not in SERVICES:
             raise SetupError(f"--container 서비스는 {', '.join(SERVICES)} 중 하나다: {item!r}")
         containers[service] = check_name(name, f"{service} 컨테이너 이름")
+    unique_target_names(containers.values())
     targets = [target_from_inspect(inspect(name), service, name, site, args.isolate_network or [],
                                    args.preserve_network or [])
                for service, name in sorted(containers.items())]
@@ -161,14 +172,14 @@ def agent_dependencies(bundle, entries, inspect):
     if not entries:
         return {}
     backend = next(target for target in bundle["targets"] if target["service"] == "backend")
-    workload_names = {target["name"] for target in bundle["targets"]}
-    seen = set()
+    seen = unique_target_names(target["name"] for target in bundle["targets"])
     dependencies = []
     for entry in entries:
         name, _, operations = entry.partition("=")
         name = check_name(name, "--agent-dependency 컨테이너 이름")
-        if name.lower() in seen or name in workload_names:
-            raise SetupError(f"{name}: Agent 대상과 겹치거나 중복된 의존 컨테이너")
+        folded = name.casefold()
+        if folded in seen:
+            raise SetupError(f"{name}: 직접 또는 의존 대상 컨테이너 이름 충돌")
         on_restart, _, on_recreate = operations.partition(",")
         if on_restart not in ("verify", "restart") or on_recreate not in ("recreate", "restart"):
             raise SetupError("--agent-dependency 형식은 NAME=verify,recreate 또는 NAME=restart,restart")
@@ -189,7 +200,7 @@ def agent_dependencies(bundle, entries, inspect):
             raise SetupError(f"{name}: backend 네임스페이스를 공유하는 경우에만 recreate를 지정한다")
         if (on_restart == "verify") != shares_parent:
             raise SetupError(f"{name}: backend 네임스페이스를 공유하면 기존 재부착을 verify로 확인한다")
-        seen.add(name.lower())
+        seen.add(folded)
         dependencies.append({"name": name, "image_id": row["Image"], "labels": compose_labels,
                              "shares_parent_network": shares_parent,
                              "on_restart": on_restart, "on_recreate": on_recreate})
@@ -311,6 +322,7 @@ def run_aiops(args):
     bundle = json.loads(Path(args.bundle).read_text(encoding="utf-8"))
     if bundle.get("version") != 1:
         raise SetupError("aiops-bundle.json 버전이 다르다")
+    unique_target_names(target["name"] for target in bundle["targets"])
     key = Path(args.hmac_key_file).resolve()
     if len(key.read_text(encoding="utf-8").strip()) < 32:
         raise SetupError("HMAC 키가 32자보다 짧다. Leafy 장비의 agent_hmac_key.txt 사본을 쓴다")

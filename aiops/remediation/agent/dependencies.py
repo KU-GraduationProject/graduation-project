@@ -1,16 +1,35 @@
 """Agent-local observer follow-up for a single verified backend operation."""
+from datetime import datetime, timezone
+from decimal import Decimal
+import hashlib
+import json
 import re
 import time
 
-from docker.types import Mount
+from docker.types import LogConfig, Mount
 
 
 _CONTAINER_ID = re.compile(r"[a-f0-9]{64}")
 _NETNS = re.compile(rb"net:\[[0-9]+\]")
+_DOCKER_TIMESTAMP = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z")
+_LOG_DRIVERS = {"json-file", "local", "none", "syslog", "journald", "gelf", "fluentd",
+                "awslogs", "splunk", "etwlogs", "gcplogs"}
 
 
 class DependencyDenied(ValueError):
     pass
+
+
+class _CheckpointFailed(Exception):
+    """Persisting the retirement plan failed; do not advance Docker operations."""
+
+
+def _checkpoint(callback, item):
+    if callback is not None:
+        try:
+            callback(item)
+        except Exception as exc:
+            raise _CheckpointFailed() from exc
 
 
 def _reload(container):
@@ -72,7 +91,14 @@ def capture_dependencies(client, rules, parent_id):
                 if (parent.get("Id") != parent_id or _network_mode(doc) not in
                         ("container:" + parent_id, "container:" + _name(parent))):
                     raise DependencyDenied("original_dependency_backend_binding_unconfirmed")
-            results.append({"name": rule.name, "snapshot": _snapshot(doc)})
+            snapshot = _snapshot(doc)
+            if rule.shares_parent_network:
+                try:
+                    snapshot["logging_sha256"] = _logging_digest(_log_config(doc))
+                except DependencyDenied:
+                    # Same-ID verification can still run without modifying logging.
+                    snapshot["logging_sha256"] = None
+            results.append({"name": rule.name, "snapshot": snapshot})
         except DependencyDenied as exc:
             results.append({"name": rule.name, "detail": str(exc)})
         except Exception:
@@ -96,27 +122,68 @@ def _verify_attachment(parent, child, before_parent, before_child):
     return parent_ns
 
 
+def _attachment_snapshot(client, rule, parent_id, child_id, mode):
+    parent, parent_doc = _parent(client, parent_id)
+    child, doc = _dependent(client, rule)
+    snapshot = _snapshot(doc)
+    if snapshot["container_id"] != child_id or snapshot["network_mode"] != mode:
+        raise DependencyDenied("dependency_changed_while_verifying_attachment")
+    if not _running(snapshot):
+        return None
+    try:
+        namespace = _verify_attachment(parent, child, _snapshot(parent_doc), snapshot)
+    except Exception:
+        # A concurrent supervisor restart may stop the process during exec.
+        return None
+    if namespace:
+        return {**snapshot, "network_namespace": namespace, "backend_container_id": parent_id}
+    return None
+
+
 def _await_attachment(client, rule, parent_id, child_id, mode, monotonic, sleep):
     deadline = monotonic() + rule.verify_timeout_seconds
-    # A bounded observation of #97's independent restart, also safe on a clock jump.
     for _ in range(rule.verify_timeout_seconds + 1):
-        parent, parent_doc = _parent(client, parent_id)
-        child, doc = _dependent(client, rule)
-        snapshot = _snapshot(doc)
-        if snapshot["container_id"] != child_id or _network_mode(doc) != mode:
-            raise DependencyDenied("dependency_changed_while_verifying_attachment")
-        if _running(snapshot):
-            try:
-                namespace = _verify_attachment(parent, child, _snapshot(parent_doc), snapshot)
-            except Exception:
-                # A concurrent supervisor restart may stop the process during exec.
-                namespace = None
-            if namespace:
-                return {**snapshot, "network_namespace": namespace, "backend_container_id": parent_id}
         if monotonic() >= deadline:
             break
-        sleep(min(1, max(0, deadline - monotonic())))
+        attached = _attachment_snapshot(client, rule, parent_id, child_id, mode)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        if attached is not None:
+            return attached
+        sleep(min(1, remaining))
     raise DependencyDenied("dependency_namespace_unconfirmed")
+
+
+def _log_config(doc):
+    settings = (doc.get("HostConfig") or {}).get("LogConfig")
+    if not isinstance(settings, dict) or set(settings) != {"Type", "Config"}:
+        raise DependencyDenied("unsupported_dependency_log_config")
+    driver, options = settings["Type"], settings["Config"]
+    if (not isinstance(driver, str) or driver not in _LOG_DRIVERS
+            or not isinstance(options, dict)
+            or any(not isinstance(key, str) or not key or not isinstance(value, str)
+                   for key, value in options.items())
+            or driver == "none" and options):
+        raise DependencyDenied("unsupported_dependency_log_config")
+    return LogConfig(type=driver, config=dict(options))
+
+
+def _logging_digest(settings):
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def _started_after(value, boundary):
+    stamp = _DOCKER_TIMESTAMP.fullmatch(value) if isinstance(value, str) else None
+    if stamp is None:
+        return False
+    second, fraction = stamp.groups()
+    try:
+        seconds = int(datetime.fromisoformat(second).replace(tzinfo=timezone.utc).timestamp())
+        started = Decimal(seconds) + Decimal("0." + (fraction or "0"))
+        return started > Decimal(str(boundary))
+    except (ValueError, ArithmeticError):
+        return False
 
 
 def _mount_specs(doc):
@@ -168,45 +235,65 @@ def _check_deadline(expires_at, clock):
         raise DependencyDenied("approval_expired_before_dependency_mutation")
 
 
-def _recreate(client, rule, child, doc, parent_id, expires_at, clock, verify, item):
+def _recreate(client, rule, child, doc, parent_id, expires_at, clock, verify, item, on_checkpoint):
     options, mount_specs = _recreate_options(client, doc)
+    log_config = _log_config(doc)
     retained = rule.name[:101] + "--retained-" + doc["Id"][:12]
+    _check_deadline(expires_at, clock)
+    item["status"] = "UNKNOWN"
+    retirement = {"container_id": doc["Id"], "planned_name": retained,
+                  "rename_verified": False, "stop_verified": False, "removed": False}
+    item["retained"] = retirement
+    _checkpoint(on_checkpoint, item)
     _check_deadline(expires_at, clock)
     # Retire the old generation first so any observer policy must see it under a
     # different name even if cutover is interrupted. Volumes survive both IDs.
-    item["status"] = "UNKNOWN"
     child.update(restart_policy={"Name": "no", "MaximumRetryCount": 0})
     _check_deadline(expires_at, clock)
     child.rename(retained)
+    _, renamed_doc = _dependent(client, rule, retained)
+    if renamed_doc["Id"] != doc["Id"]:
+        raise DependencyDenied("retired_dependency_rename_unconfirmed")
+    retirement.update(rename_verified=True, name=retained)
+    _checkpoint(on_checkpoint, item)
     _check_deadline(expires_at, clock)
     child.stop()
     _, old_doc = _dependent(client, rule, retained)
-    item["retained"] = _snapshot(old_doc)
     state = old_doc.get("State") or {}
     if (old_doc["Id"] != doc["Id"] or state.get("Running") is not False or state.get("Restarting")
             or (old_doc["HostConfig"].get("RestartPolicy") or {}).get("Name") != "no"):
         raise DependencyDenied("retired_dependency_stop_unconfirmed")
+    retirement.update(stop_verified=True, snapshot=_snapshot(old_doc))
+    _checkpoint(on_checkpoint, item)
     _parent(client, parent_id)
     mode = "container:" + parent_id
     _check_deadline(expires_at, clock)
-    created = client.containers.create(rule.image_id, name=rule.name, network_mode=mode, **options)
+    created = client.containers.create(rule.image_id, name=rule.name, network_mode=mode,
+                                       log_config=log_config, **options)
     _, new_doc = _dependent(client, rule)
     new_id = new_doc["Id"]
     item["after"] = _snapshot(new_doc)
     if (new_id != created.id or new_id == doc["Id"] or _network_mode(new_doc) != mode
             or _mount_specs(new_doc) != mount_specs):
         raise DependencyDenied("new_dependency_config_unconfirmed")
+    try:
+        matches_logging = _log_config(new_doc) == log_config
+    except DependencyDenied:
+        matches_logging = False
+    if not matches_logging:
+        raise DependencyDenied("new_dependency_log_config_unconfirmed")
     _check_deadline(expires_at, clock)
     created.start()
     after = verify(new_id, mode)
     item["after"] = after
     _check_deadline(expires_at, clock)
     child.remove(v=False)
-    item["retained"]["removed"] = True
+    retirement["removed"] = True
 
 
 def apply_dependencies(client, rules, before, action, new_parent_id, expires_at, *,
-                       on_result=None, clock=time.time, monotonic=time.monotonic, sleep=time.sleep):
+                       primary_verified_at, on_checkpoint=None, on_result=None, clock=time.time,
+                       monotonic=time.monotonic, sleep=time.sleep):
     """Run an ordered follow-up once; persist each outcome before advancing."""
     if action not in {"RESTART", "RECREATE"}:
         raise ValueError("dependency follow-up requires a verified backend restart or recreate")
@@ -232,6 +319,8 @@ def apply_dependencies(client, rules, before, action, new_parent_id, expires_at,
                 return _await_attachment(client, rule, new_parent_id, child_id, mode, monotonic, sleep)
 
             if operation == "recreate" and current["container_id"] != original["container_id"]:
+                if _logging_digest(_log_config(doc)) != original["logging_sha256"]:
+                    raise DependencyDenied("new_dependency_log_config_unconfirmed")
                 item["after"] = verify(current["container_id"], exact_mode)
                 detail = "dependency_already_recreated_and_attached"
             else:
@@ -243,8 +332,8 @@ def apply_dependencies(client, rules, before, action, new_parent_id, expires_at,
                     item["after"] = verify(current["container_id"], current["network_mode"])
                     detail = "dependency_namespace_verified_without_restart"
                 elif operation == "restart":
-                    if not (_running(current) and current["started_at"] and
-                            current["started_at"] != original["started_at"]):
+                    if not (_running(current) and current["started_at"] != original["started_at"]
+                            and _started_after(current["started_at"], primary_verified_at)):
                         _check_deadline(expires_at, clock)
                         item["status"] = "UNKNOWN"
                         child.restart()
@@ -252,7 +341,8 @@ def apply_dependencies(client, rules, before, action, new_parent_id, expires_at,
                         after = _snapshot(after_doc)
                         item["after"] = after
                         if (after["container_id"] != current["container_id"] or not _running(after)
-                                or not after["started_at"] or after["started_at"] == current["started_at"]):
+                                or after["started_at"] == current["started_at"]
+                                or not _started_after(after["started_at"], primary_verified_at)):
                             raise DependencyDenied("dependency_restart_unconfirmed")
                         detail = "dependency_restarted"
                     else:
@@ -261,9 +351,12 @@ def apply_dependencies(client, rules, before, action, new_parent_id, expires_at,
                     if current["network_mode"] != original["network_mode"]:
                         raise DependencyDenied("dependency_backend_binding_changed")
                     _check_deadline(expires_at, clock)
-                    _recreate(client, rule, child, doc, new_parent_id, expires_at, clock, verify, item)
+                    _recreate(client, rule, child, doc, new_parent_id, expires_at, clock, verify, item,
+                              on_checkpoint)
                     detail = "dependency_recreated_and_attached"
             item.update(status="SUCCESS", detail=detail)
+        except _CheckpointFailed as exc:
+            raise exc.__cause__
         except DependencyDenied as exc:
             item["detail"] = str(exc)
         except Exception:
@@ -273,4 +366,19 @@ def apply_dependencies(client, rules, before, action, new_parent_id, expires_at,
         results.append(item)
         if on_result is not None:
             on_result(item)
+    if all(item["status"] == "SUCCESS" for item in results):
+        for rule, item in zip(rules, results):
+            if not rule.shares_parent_network:
+                continue
+            expected = item["after"]
+            deadline = monotonic() + rule.verify_timeout_seconds
+            try:
+                attached = _attachment_snapshot(client, rule, new_parent_id, expected["container_id"],
+                                                expected["network_mode"])
+            except Exception:
+                attached = None
+            if attached is None or monotonic() >= deadline:
+                item.update(status="UNKNOWN", detail="dependency_final_namespace_unconfirmed")
+                if on_result is not None:
+                    on_result(item)
     return results
