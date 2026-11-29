@@ -1,5 +1,6 @@
 # 복사해서 postgres-exporter.yml 로 저장하고 <LEAFY_TAILSCALE_IP>를 바꾼다. postgres-exporter.yml 은 커밋하지 않는다.
-# site 라벨: AIOps PC 자체 지표와 구분하기 위한 값
+# site: leafy-telemetry.yml 과 같은 값(LEAFY_SITE, 관측 바인딩 site). split_setup.py aiops 가 이 파일을 만든다.
+# 호스트 PostgreSQL 은 앱 DB(datname="leafy") 외에 빈 DB(예: leafy_db)도 함께 노출한다 — 룰은 datname 으로 고른다.
 - targets: ["<LEAFY_TAILSCALE_IP>:9187"]
   labels:
-    site: leafy-pc
+    site: gc-mac

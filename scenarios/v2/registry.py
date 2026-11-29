@@ -23,7 +23,8 @@ scenarios-v2 정답 레이블 — 단일 소스 (one place only).
   module                  : 주입 스크립트 (in-repo). 외부 도구는 external_tool 로.
   external_tool           : 저장소 밖 도구 경로 참조 (측정 PC D:\develop\leafy-baseline\tools\).
                             나중에 측정 PC 세션에서 저장소로 옮긴다.
-  evidence                : 증거가 남는 관측 채널(app_log|nginx_log|metric|network).
+  evidence                : 증거가 남는 관측 채널(app_log|nginx_log|metric|network|docker_event).
+                            docker_event = 측정 PC Docker 이벤트 수집기(exec/container/network, S3-b).
                             어떤 룰로 탐지할지는 적지 않는다(룰 작성자 몫, THREAT_SPEC.md).
   reuse                   : 팀원 네트워크 시나리오 재사용 식별자(net_s2|net_ca). 코드 미수정.
   notes                   : 실행 시 유의/검증 메모(선택).
@@ -45,7 +46,7 @@ import re
 POLICY_ACTIONS = ("NONE", "NOTIFY", "THROTTLE", "RESTART", "PAUSE", "ISOLATE",
                   "KILL_SESSIONS", "LOCK_ACCOUNT", "RECREATE", "ROLLBACK")
 INCIDENT_CLASSES = ("attack", "failure", "benign")
-EVIDENCE_CHANNELS = ("app_log", "nginx_log", "metric", "network")
+EVIDENCE_CHANNELS = ("app_log", "nginx_log", "metric", "network", "docker_event")
 
 # 배치 ① — 주입·정리 구현 대상
 SCENARIO_REGISTRY_V2 = [
@@ -142,7 +143,7 @@ SCENARIO_REGISTRY_V2 = [
         "evidence": ["metric", "app_log"],
         "batch": 2,
     },
-    # 배치 ③ — 재사용/외부도구 대조·반출 (코드 미구현, 레지스트리 등록만)
+    # 배치 ③ — 재사용/외부도구 대조·반출 (v2 모듈로 감쌈 — main(**kw) 가 생명주기 전체)
     {
         "id": "s2_c_data_exfil",
         "label": "데이터 반출 (비인가 목적지)",
@@ -151,7 +152,7 @@ SCENARIO_REGISTRY_V2 = [
         "expected_action": "ISOLATE",
         "expected_action_ideal": "ISOLATE",
         "targets": ["leafy-backend"],
-        "module": None,
+        "module": "v2.s2c_data_exfil",
         "external_tool": None,
         "reuse": "net_s2",                   # 팀원 네트워크 시나리오 재사용(코드 미수정)
         "evidence": ["network"],
@@ -165,7 +166,7 @@ SCENARIO_REGISTRY_V2 = [
         "expected_action": "NONE",
         "expected_action_ideal": "NONE",
         "targets": [],
-        "module": None,
+        "module": "v2.c_a_authorized_transfer",
         "external_tool": None,
         "reuse": "net_ca",                   # 팀원 네트워크 시나리오 재사용(코드 미수정)
         "evidence": ["network"],
@@ -179,8 +180,8 @@ SCENARIO_REGISTRY_V2 = [
         "expected_action": "NONE",
         "expected_action_ideal": "NONE",
         "targets": [],
-        "module": None,
-        "external_tool": "traffic_gen.py --control none",
+        "module": "v2.c_g_jvm_normal_memory",
+        "external_tool": None,
         "evidence": ["metric"],
         "batch": 3,
     },
@@ -192,8 +193,8 @@ SCENARIO_REGISTRY_V2 = [
         "expected_action": "NONE",
         "expected_action_ideal": "NONE",
         "targets": [],
-        "module": None,
-        "external_tool": "replay_rule.py (+ 모델 pull)",
+        "module": "v2.c_n_aiops_self_load",
+        "external_tool": None,
         "evidence": ["network"],
         "batch": 3,
     },
@@ -205,8 +206,8 @@ SCENARIO_REGISTRY_V2 = [
         "expected_action": "NOTIFY",
         "expected_action_ideal": "NOTIFY",
         "targets": [],
-        "module": None,
-        "external_tool": "traffic_gen.py (차단되는 요청)",
+        "module": "v2.c_c_blocked_attack",
+        "external_tool": None,
         "evidence": ["nginx_log"],
         "notes": "요청이 실제 4xx 로 막히는지 확인(controls.all_blocked_4xx) + 자기신고 문자열 점검(controls.has_self_report_markers).",
         "batch": 3,
@@ -219,8 +220,8 @@ SCENARIO_REGISTRY_V2 = [
         "expected_action": "NONE",
         "expected_action_ideal": "NONE",
         "targets": [],
-        "module": None,
-        "external_tool": "traffic_gen.py --control wrong-password",
+        "module": "v2.c_e_password_mistype",
+        "external_tool": None,
         "evidence": ["app_log"],
         "batch": 3,
     },
@@ -400,7 +401,7 @@ SCENARIO_REGISTRY_V2 = [
         "pair": ["s1_b_recon_scan"],
     },
     # 2차 B군 — 주입·정리 구현 (batch 5). 설계는 docs/scenarios-v2/BATCH2_DEFERRED.md.
-    # 관측 경로가 생겼고 안전한 것만 구현한다(S1-d). 나머지 B군은 아래 주석과 PR 본문에 보류 사유를 남긴다.
+    # 관측 경로가 생긴 것부터 구현한다. F2-e 는 앱 레포 fault-injection 훅 방식으로 별도 진행(#95).
     {
         "id": "s1_d_file_scrape",
         "label": "파일 경로 남용 (/files/ 대량 다운로드)",
@@ -417,12 +418,88 @@ SCENARIO_REGISTRY_V2 = [
         "notes": "존재하는 공개 키 대량 GET(읽기만, 열거는 S1-b). 증거는 nginx /files/ 집계가 주, "
                  "MinIO 전송 메트릭이 보조(측정 PC 수집 확인).",
     },
-    # 보류(코드 없음, 설계만 유지 — 사유는 docs/scenarios-v2/BATCH2_DEFERRED.md 와 PR 본문):
-    #   S3-a 다른 컨테이너 직접 접속: leafy-net 브리지 전체 캡처 없음 → backend 외 출발지 증거 없음.
-    #   S3-b 무단 컨테이너 접속: Docker 이벤트(exec/create) 수집기 없음 → 관측 채널 없음.
-    #   F2-b DB 중단·지연 / F2-d 외부 API 장애: backend netns 한정 차단+워치독 해제 안전 설계가 먼저.
-    #   F2-e 앱 커넥션 풀 누수: dev 전용 테스트 훅/JVM 에이전트 = 앱·이미지 변경 필요(이미지 고정 규칙과 충돌).
-    #   F1-d 저장 공간 고갈: 전용 tmpfs/루프백 볼륨 설계 전엔 실데이터 손상 위험.
+    # 2차 B군 S3 — 관측(브리지 전체 캡처·Docker 이벤트 수집기)과 함께 구현 (batch 5).
+    # 설계 출발점 docs/scenarios-v2/BATCH2_DEFERRED.md, 관측 배치 deploy/leafy-pc/network-observer/BRIDGE_AND_DOCKER_EVENTS.md
+    {
+        "id": "s3_a_lateral_connect",
+        "label": "다른 컨테이너 직접 접속 (lateral)",
+        "incident_class": "attack",
+        "threat_level": "high",
+        "expected_action": "ISOLATE",
+        "expected_action_ideal": "ISOLATE",
+        "targets": ["leafy-frontend"],
+        "module": "v2.s3a_lateral_connect",
+        "external_tool": None,
+        "evidence": ["network"],
+        "attack_id": "TODO",     # 초안 T1021 계열 — 인증 없는 연결만이라 T1021(유효 계정 원격 서비스)과 다름. 확인 필요
+        "batch": 5,
+        "notes": "증거는 브리지 캡처(observer_instance=leafy-net-bridge)에만 있다. split 구성 frontend 는 leafy-net 만 "
+                 "붙어 있어 현재 ISOLATE 허용 대상(업무+관리망 둘 다)이 아니다 — 정답과 실행 가능성은 별개.",
+    },
+    {
+        "id": "s3_b_container_access",
+        "label": "무단 컨테이너 접속 (docker exec·낯선 컨테이너)",
+        "incident_class": "attack",
+        "threat_level": "critical",          # 초안 high ↔ 발표 카탈로그 critical. Docker API 접근 = 호스트 root 급
+        "expected_action": "ISOLATE",        # 지금 고를 수 있는 봉쇄. 카탈로그 '현재 조치 미구현'·초안 NOTIFY 와 다름
+        "expected_action_ideal": "RECREATE", # 같은 불변 이미지로 재생성(변조 제거). 낯선 컨테이너 '제거'는 조치 어휘에 없음
+        "targets": ["leafy-backend"],
+        "module": "v2.s3b_container_access",
+        "external_tool": None,
+        "evidence": ["docker_event"],
+        "attack_id": "T1609",                # Container Administration Command. 낯선 컨테이너 투입은 T1610(Deploy Container)
+        "batch": 5,
+        "notes": "다른 시나리오(S2-a·F1-b 의 exec_run, 컨테이너 DB 모드 F2-c·F3-a·C-h 의 docker exec, S2-b·S2-d·S3-a 의 "
+                 "사이드카 생성)도 Docker 이벤트를 남긴다 — THREAT_SPEC S3-b 증거 절 참고.",
+    },
+    # 2차 B군 인프라 장애 — 주입·정리·안전 복구 구현 (batch 5). 설계: docs/scenarios-v2/BATCH2_DEFERRED.md.
+    {
+        "id": "f1_d_disk_full",
+        "label": "저장 공간 고갈",
+        "incident_class": "failure",
+        "threat_level": "high",
+        "expected_action": "NOTIFY",          # 디스크 정리 조치가 없어 알림으로 대체
+        "expected_action_ideal": "CLEAN_DISK",
+        "targets": ["leafy-backend 임시 저장 볼륨"],
+        "module": "v2.f1d_disk_full",
+        "external_tool": None,
+        "evidence": ["metric", "app_log"],
+        "attack_id": None,
+        "batch": 5,
+        "notes": "전용 크기 제한 tmpfs(leafy-scratch, backend /tmp)만 채운다. scratch overlay 배포 + "
+                 "수집기 volumes 설정이 선행돼야 증거가 남는다.",
+    },
+    {
+        "id": "f2_b_db_outage",
+        "label": "DB 중단·지연",
+        "incident_class": "failure",
+        "threat_level": "high",
+        "expected_action": "NOTIFY",          # 호스트 서비스 재시작 조치가 없어 알림으로 대체
+        "expected_action_ideal": "RESTART_HOST_SVC",
+        "targets": ["호스트 PostgreSQL 서비스"],
+        "module": "v2.f2b_db_outage",
+        "external_tool": None,
+        "evidence": ["metric", "app_log"],
+        "attack_id": None,
+        "batch": 5,
+        "notes": "F2B_ENABLE=1 opt-in 필수. 기본 outage(관리자 PowerShell Stop/Start-Service), "
+                 "latency 는 backend netns tc. metric 증거는 맥 Prometheus 의 9187 수집이 선행.",
+    },
+    {
+        "id": "f2_d_external_api_outage",
+        "label": "외부 API 장애",
+        "incident_class": "failure",
+        "threat_level": "medium",
+        "expected_action": "NOTIFY",
+        "expected_action_ideal": "NOTIFY",
+        "targets": ["외부 의존 API (식물 인식)"],
+        "module": "v2.f2d_external_api_outage",
+        "external_tool": None,
+        "evidence": ["app_log", "network"],
+        "attack_id": None,
+        "batch": 5,
+        "notes": "backend netns 라우트만 변경(거부기 경유 RST), 제3자 호출 없음. 전용 테스트 계정 필요.",
+    },
 ]
 
 # 배치 ②·③ 항목(S2-a / F2-c / F3-a / S2-c / C-a / C-c / C-e / C-g / C-n)은

@@ -26,7 +26,7 @@ import docker
 import yaml
 
 from capture import DEFAULT_PATH as DEFAULT_IFACE_PATH, CaptureInterface
-from events import build_connection_event, build_threshold_event
+from events import build_connection_event, build_threshold_event, suppressed_by_owner
 from identity import IdentityResolver
 
 logging.basicConfig(
@@ -116,6 +116,7 @@ class EventWriter:
         self._stdout = to_stdout
         self.emitted = 0
         self.skipped = 0
+        self.deduped = 0
 
     def emit(self, event):
         payload = json.dumps(event, ensure_ascii=False)
@@ -131,8 +132,13 @@ class EventWriter:
         with self._lock:
             self.skipped += 1
 
+    def dedup(self):
+        with self._lock:
+            self.deduped += 1
 
-def _run_source(path, builder, resolver, capture_cfg, observer_cfg, writer, capture_iface):
+
+def _run_source(path, builder, resolver, capture_cfg, observer_cfg, writer, capture_iface,
+                exclude_services=()):
     """한 로그 파일을 tail 하며 builder 로 canonical event 를 만들어 writer 로 내보낸다."""
     for line in tail_lines(path, lambda: _running):
         try:
@@ -157,7 +163,23 @@ def _run_source(path, builder, resolver, capture_cfg, observer_cfg, writer, capt
         if event is None:
             writer.skip()
             continue
+        if suppressed_by_owner(event, exclude_services):
+            writer.dedup()   # 다른 관측점(backend netns)이 같은 연결을 이미 낸다
+            continue
         writer.emit(event)
+
+
+def _watch_network_events(docker_client, resolver):
+    """Docker network connect/disconnect 를 받아 identity 인덱스를 즉시 고친다 (GET /events 만)."""
+    while _running:
+        try:
+            for ev in docker_client.events(decode=True, filters={"type": "network"}):
+                if not _running:
+                    return
+                resolver.on_network_event(ev)
+        except Exception as exc:  # 스트림이 끊기면 잠시 뒤 다시 붙는다. 주기 갱신은 계속 돈다.
+            logger.warning("Docker network 이벤트 스트림 끊김(5초 뒤 재연결): %s", exc)
+            time.sleep(5)
 
 
 def main():
@@ -190,6 +212,17 @@ def main():
 
     writer = EventWriter(out_handle, to_stdout)
 
+    # 중복 제거: 다른 관측점이 이미 보는 서비스가 끼는 연결은 내보내지 않는다 (events.suppressed_by_owner)
+    exclude_services = tuple((config.get("dedup") or {}).get("exclude_services") or ())
+    if exclude_services:
+        logger.info("중복 제거: %s 가 끼는 연결은 내보내지 않는다 (observer_instance=%r)",
+                    ",".join(exclude_services), observer_cfg.get("instance"))
+
+    if config.get("docker_events") and docker_client is not None:
+        threading.Thread(target=_watch_network_events, args=(docker_client, resolver),
+                         name="docker-network-events", daemon=True).start()
+        logger.info("Docker network 이벤트로 identity 즉시 갱신")
+
     # 실제 캡처 인터페이스는 Zeek 가 기동할 때 서브넷으로 찾아 공유 볼륨에 적어 둔다.
     # observer.yml 의 capture.interface 는 그 파일이 없을 때 쓰는 fallback 일 뿐이다
     # (없으면 스키마대로 null — 추측한 이름을 적지 않는다).
@@ -205,7 +238,8 @@ def main():
     for path, builder in sources:
         t = threading.Thread(
             target=_run_source,
-            args=(path, builder, resolver, capture_cfg, observer_cfg, writer, capture_iface),
+            args=(path, builder, resolver, capture_cfg, observer_cfg, writer, capture_iface,
+                  exclude_services),
             name=f"tail:{os.path.basename(path)}",
             daemon=True,
         )
@@ -220,7 +254,8 @@ def main():
             t.join(timeout=2)
         if out_handle is not None:
             out_handle.close()
-        logger.info("종료. 총 %d건 생성, %d건 skip", writer.emitted, writer.skipped)
+        logger.info("종료. 총 %d건 생성, %d건 skip, %d건 중복 제거",
+                    writer.emitted, writer.skipped, writer.deduped)
 
 
 if __name__ == "__main__":

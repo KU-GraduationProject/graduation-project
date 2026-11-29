@@ -148,6 +148,16 @@ VARIANT_SPECS: dict[str, dict[str, dict]] = {
                    "duration_seconds": ("int", 180, 420)},
         "short-grab": {"strength": ("fixed", "strong"), "duration_seconds": ("int", 60, 120)},
     },
+    "s3_a_lateral_connect": {
+        "probe-once": {"strength": ("fixed", "weak")},
+        "repeated": {"strength": ("choice", ["medium", "strong"]),
+                     "background": ("choice", ["none", "normal_load"])},
+    },
+    "s3_b_container_access": {
+        "exec-and-attach": {"hold_seconds": ("int", 30, 120),
+                            "exec_cmd": ("choice", ["id", "whoami", "hostname"])},
+        "exec-only": {"stranger": ("fixed", False), "exec_cmd": ("choice", ["id", "uname"])},
+    },
 }
 
 

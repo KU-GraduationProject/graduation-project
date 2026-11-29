@@ -126,3 +126,17 @@ def build_threshold_event(record, resolver, capture_cfg, observer_cfg):
         "observer_instance": observer_cfg.get("instance"),
         "observer_meta": meta,
     }
+
+
+def suppressed_by_owner(event, exclude_services):
+    """
+    다른 관측점이 이미 보는 연결인가 (중복 제거, S3 브리지 캡처).
+
+    backend netns 캡처(기존, observer_instance=null)와 leafy-net 브리지 전체 캡처(새, observer_instance
+    지정)를 함께 돌리면 backend 가 끼는 연결은 양쪽에 다 잡힌다. 기존 룰·Pipeline 입력을 바꾸지 않도록
+    backend 가 끼는 연결은 backend netns 쪽만 내보내고, 브리지 쪽은 그 밖의 연결(frontend->minio,
+    낯선 컨테이너->db 등)만 내보낸다. 정체성이 unknown 이면 걸러지지 않는다(유실보다 중복이 낫다).
+    """
+    if not exclude_services:
+        return False
+    return event.get("src_service") in exclude_services or event.get("dst_service") in exclude_services

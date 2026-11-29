@@ -20,10 +20,6 @@ B_GROUP = {
     "s1_d_file_scrape": ("attack", "medium", "NOTIFY", "BLOCK_PATH", ["nginx_log", "metric"], "T1530"),
 }
 # 설계만 있고 이번 배치에서 보류한 B군 — 레지스트리/디스패치에 들어오면 안 된다.
-DEFERRED = ("s3_a_lateral", "s3_b_container_access", "f2_b_db_outage",
-            "f2_d_external_api_outage", "f2_e_pool_leak", "f1_d_disk_full")
-
-
 def row(sid):
     return next((r for r in registry.SCENARIO_REGISTRY_V2 if r["id"] == sid), None)
 
@@ -38,12 +34,6 @@ class RegistryBGroup(unittest.TestCase):
                              (cls, thr, act, ideal, ev, aid), sid)
             self.assertEqual(r["batch"], 5)
             importlib.import_module(r["module"])
-
-    def test_deferred_not_registered(self):
-        ids = {r["id"] for r in registry.SCENARIO_REGISTRY_V2}
-        for sid in DEFERRED:
-            self.assertNotIn(sid, ids, sid)
-            self.assertNotIn(sid, v2run._MODULES, sid)
 
     def test_dispatchable_and_dry_run(self):
         for sid in B_GROUP:

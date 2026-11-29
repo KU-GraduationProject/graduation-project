@@ -35,8 +35,22 @@ LINE = re.compile(r'([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+([^\s]+)(?:\s+([0-
 LABEL = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\[\\"n])*)"\s*(,|$)')
 
 
+VOLUME_PATH = re.compile(r'/volumes/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z')
+
+
 class ContractError(ValueError):
     pass
+
+
+def volume_stats(path, statvfs=None, ismount=None):
+    """(size, free) bytes of a volume mounted at path. If path is not a mount point the
+    statvfs would describe the collector's own filesystem, so that is rejected."""
+    import os
+    statvfs, ismount = statvfs or os.statvfs, ismount or os.path.ismount
+    if not ismount(path):
+        raise ContractError('volume path is not a mount point')
+    st = statvfs(path)
+    return st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
 
 
 @dataclass(frozen=True)
@@ -115,13 +129,16 @@ class Config:
     source: str  # Stable observer/daemon identity, NOT the scrape address.
     project: str
     targets: dict[str, str]  # Observed Compose service -> exact Docker name.
+    # Optional: Docker volume name -> {service, path}. The volume is mounted read-only
+    # into this collector at `path`; free space is read with statvfs (F1-d scratch tmpfs).
+    volumes: dict[str, dict[str, str]] | None = None
 
     @classmethod
     def load(cls, path):
         raw = json.loads(Path(path).read_text(encoding='utf-8-sig'))
-        if set(raw) != {'site', 'source', 'project', 'targets'}:
+        if not {'site', 'source', 'project', 'targets'} <= set(raw) <= {'site', 'source', 'project', 'targets', 'volumes'}:
             raise ContractError('unexpected config fields')
-        cfg = cls(**raw)
+        cfg = cls(**{'volumes': {}, **raw})
         if not all(isinstance(v, str) and NAME.fullmatch(v) and 'REPLACE' not in v
                    for v in (cfg.site, cfg.source, cfg.project)):
             raise ContractError('set observed site/source/project')
@@ -131,6 +148,12 @@ class Config:
             raise ContractError('set exact observed Docker names')
         if len(set(cfg.targets.values())) != len(cfg.targets):
             raise ContractError('duplicate target name')
+        if not isinstance(cfg.volumes, dict) or not all(
+                isinstance(v, str) and NAME.fullmatch(v) and isinstance(spec, dict)
+                and set(spec) == {'service', 'path'} and spec['service'] in cfg.targets
+                and isinstance(spec['path'], str) and VOLUME_PATH.fullmatch(spec['path'])
+                for v, spec in cfg.volumes.items()):
+            raise ContractError('volumes: name -> {service: observed target service, path: /volumes/<name>}')
         return cfg
 
     def base(self):
@@ -280,8 +303,9 @@ def resources(cfg, items, raw, now=None):
 
 
 class Collector:
-    def __init__(self, cfg, docker, cadvisor, clock=time.time):
+    def __init__(self, cfg, docker, cadvisor, clock=time.time, stats=volume_stats):
         self.cfg, self.docker, self.cadvisor, self.clock = cfg, docker, cadvisor, clock
+        self.stats = stats
         self.last_success = {'docker': 0, 'resources': 0}
 
     def collect(self):
@@ -341,6 +365,18 @@ class Collector:
             else:
                 ok['docker'] = 0
             output.append(line('leafy_telemetry_target_scrape_success', target_labels, success))
+        for volume, spec in sorted((cfg.volumes or {}).items()):
+            name = cfg.targets[spec['service']]
+            labels = {**cfg.base(), 'runtime': 'container', 'service': spec['service'],
+                      'target': name, 'name': name, 'volume': volume}
+            try:
+                size, free = self.stats(spec['path'])
+                output.append(line('leafy_volume_size_bytes', labels, size))
+                output.append(line('leafy_volume_free_bytes', labels, free))
+                success = 1
+            except Exception:
+                success = 0  # No fabricated size/free on failure.
+            output.append(line('leafy_volume_scrape_success', labels, success))
         now = self.clock()
         for component, success in ok.items():
             if success:
@@ -360,6 +396,9 @@ class Collector:
             'leafy_container_memory_limit_configured': 'gauge',
             'leafy_telemetry_target_present': 'gauge',
             'leafy_telemetry_target_scrape_success': 'gauge',
+            'leafy_volume_size_bytes': 'gauge',
+            'leafy_volume_free_bytes': 'gauge',
+            'leafy_volume_scrape_success': 'gauge',
             'leafy_telemetry_collection_success': 'gauge',
             'leafy_telemetry_last_success_timestamp_seconds': 'gauge',
             'aiops_docker_status_scrape_success': 'gauge'}.items()]

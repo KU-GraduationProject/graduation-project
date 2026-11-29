@@ -34,6 +34,10 @@ _MODULES = {
 # 2차 A군·B군: main(**kw) 가 주입→대기→정리 전 생명주기를 맡고, 변형 파라미터는 inject 인자 이름으로 넘긴다.
 _BATCH2 = {r["id"]: r["module"] for r in SCENARIO_REGISTRY_V2 if r.get("batch") in (4, 5)}
 _MODULES.update(_BATCH2)
+# batch 3(재사용·대조 6개): batch 4 와 같은 호출 규약 + main 이 {"run_status": ok|replay|invalid} 를 돌려준다.
+# replay/invalid 는 실행 기록에 그 상태로 남아 픽스처 짝짓기(status=ok 만)에서 빠진다.
+_BATCH3 = {r["id"]: r["module"] for r in SCENARIO_REGISTRY_V2 if r.get("batch") == 3 and r.get("module")}
+_MODULES.update(_BATCH3)
 
 
 def _row(scenario_id: str) -> dict | None:
@@ -102,14 +106,17 @@ def run(scenario_id: str, dry_run: bool, variant_id: str | None = None,
             status = "ok" if code == 0 else "error"
             return code
 
-        if scenario_id in _BATCH2:
-            accepted = inspect.signature(mod.inject).parameters
+        if scenario_id in _BATCH2 or scenario_id in _BATCH3:
+            accepted = inspect.signature(mod.main if scenario_id in _BATCH3 else mod.inject).parameters
             kw = ({k: v for k, v in inst.params.items() if k in accepted} if inst is not None else {})
             if inst is not None and "background" in inst.params and "background" in accepted:
                 kw["background"] = inst.params["background"] != "none"
             if inst is not None and "seed" in accepted:
                 kw["seed"] = inst.seed
-            mod.main(**kw)
+            result = mod.main(**kw)
+            if scenario_id in _BATCH3:
+                status = (result or {}).get("run_status", "error")
+                return 0 if status in ("ok", "replay") else 1
             status = "ok"
             return 0
 

@@ -286,3 +286,11 @@ instance = generate(scenario_id, variant_id, seed):
 
 - 짝 대조는 짝 공격과 **같은 채널에 같은 종류의 신호**를 내되, 정상 쪽 특성(낮은 빈도·짧은 지속·인가 목적지·1회성)만 다르게 둔다.
 - S2-b 와 C-j 는 같은 송신 스크립트를 쓰고 **목적지만** 다르다(비인가 sink-b ↔ 허용 sink-a).
+
+## 2차 B군 S3 — 튜닝용 변형
+
+| 시나리오 | 변형 id | 축 (inject 인자) |
+|---|---|---|
+| S3-a 다른 컨테이너 직접 접속 | probe-once / repeated | strength(반복 횟수·간격), background |
+| S3-b 무단 컨테이너 접속 | exec-and-attach / exec-only | hold_seconds(낯선 컨테이너 유지), exec_cmd(허용 목록 안), stranger(붙일지) |
+

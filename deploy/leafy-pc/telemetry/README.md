@@ -56,3 +56,18 @@ Leafy 장비(맥 또는 Windows)의 컨테이너 CPU·메모리·재시작 지�
 
 맥(Docker Desktop 29.0.1, cAdvisor v0.52.1)에서 위 구성으로 HighCpuUsage·HighMemoryUsage·ContainerRestarted 식이 `site`·`name`과 함께 평가되는 것을 확인했다.
 **Windows(WSL2)는 아직 실측하지 않았다.** 처음 띄울 때 3번 확인에서 `resources=1`인지, AIOps 장비에서 9108에 닿는지(Windows 방화벽·Tailscale ACL) 먼저 본다.
+
+### 볼륨 여유 공간 (선택, F1-d)
+
+`config.json`에 `volumes`를 넣으면 collector가 그 볼륨을 읽기 전용으로 붙인 경로를 `statvfs`로 읽어
+`leafy_volume_size_bytes`·`leafy_volume_free_bytes`·`leafy_volume_scrape_success`를 낸다(라벨: 대상 identity + `volume`).
+cAdvisor 파일시스템 지표를 쓰지 않는 이유: raw cgroup 모드에는 컨테이너별 파일시스템 지표가 없고, tmpfs 볼륨 마운트는 cAdvisor가 추적하지 않는다.
+
+```json
+"volumes": {"leafy-scratch": {"service": "backend", "path": "/volumes/leafy-scratch"}}
+```
+
+- `service`는 `targets`에 있는 서비스여야 하고, `path`는 `/volumes/<이름>`이다. 그 경로가 마운트 지점이 아니면(볼륨을 안 붙임)
+  collector 자신의 파일시스템을 잘못 읽게 되므로 값을 내지 않고 `scrape_success=0`만 낸다.
+- 볼륨은 Leafy compose 쪽 `deploy/leafy-pc/scratch/docker-compose.scratch.yml`이 만든다. collector는 `compose.scratch.yml`을 덧붙여 띄운다:
+  `docker compose -f compose.remote.yml -f compose.scratch.yml up -d --build`

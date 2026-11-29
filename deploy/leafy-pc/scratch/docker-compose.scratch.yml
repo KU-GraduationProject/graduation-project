@@ -1,0 +1,25 @@
+# F1-d(저장 공간 고갈) 전용 볼륨 — backend 의 /tmp 를 크기 제한 tmpfs 로 둔다.
+#
+# 왜: Spring Boot/Tomcat 은 multipart 업로드를 java.io.tmpdir(/tmp)에 먼저 파일로 쓴다. 이 볼륨이 차면
+#     업로드가 앱 안에서 "No space left on device" 로 실패한다 — 실데이터(DB·MinIO 볼륨, Docker VM 디스크)와 무관.
+# 안전: tmpfs(메모리) + size 상한. 재생성·재부팅하면 비워진다. scenarios/v2/f1d_disk_full.py 는
+#     이 볼륨이 local tmpfs + size 상한일 때만 채운다.
+# 적용: Leafy compose 파일 목록 끝에 붙여 backend 를 한 번 재생성한다(V2_COMPOSE_FILES 에도 넣어
+#     F3-b·C-d 같은 재생성 시나리오가 이 마운트를 유지하게 한다).
+#     docker compose -f docker-compose.yml ... -f deploy/leafy-pc/scratch/docker-compose.scratch.yml up -d --no-deps backend
+#     backend 재생성 뒤 Zeek 는 옛 netns 에 남으므로 network-observer-zeek 를 재시작한다.
+# 관측: 텔레메트리 수집기가 같은 볼륨을 읽기 전용으로 붙여 여유 공간을 낸다
+#     (deploy/leafy-pc/telemetry/compose.scratch.yml + config.json "volumes").
+services:
+  backend:
+    volumes:
+      - scratch:/tmp
+
+volumes:
+  scratch:
+    name: leafy-scratch          # 텔레메트리 compose 가 external 로 찾는 고정 이름
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,mode=1777"

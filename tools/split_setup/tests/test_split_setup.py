@@ -73,12 +73,24 @@ class SplitSetupTests(unittest.TestCase):
         self.assertEqual({b.identity.source for b in observations}, {agent.source})
         self.assertEqual(env["REMEDIATION_AGENT_URL"], URL)
         self.assertIn("ISOLATE", agent.targets["leafy-backend"].actions)
-        self.assertEqual(yaml.safe_load((self.dir / "aiops/leafy-telemetry.yml").read_text()),
-                         [{"targets": ["100.64.0.2:9108"], "labels": {"site": SITE}}])
+        for job, port in (("leafy-telemetry", 9108), ("nginx-exporter", 9113), ("postgres-exporter", 9187)):
+            # site 라벨 계약: 세 대상 모두 관측 바인딩·collector 와 같은 site 를 붙인다
+            self.assertEqual(yaml.safe_load((self.dir / f"aiops/{job}.yml").read_text()),
+                             [{"targets": [f"100.64.0.2:{port}"], "labels": {"site": SITE}}], job)
+        self.assertEqual({b.identity.site for b in observations}, {SITE})
         telemetry = json.loads((self.dir / "leafy/telemetry-config.json").read_text())
         self.assertEqual(telemetry["targets"], {"backend": "leafy-backend", "frontend": "leafy-frontend",
                                                 "minio": "leafy-minio"})
         self.assertEqual(self.env(self.dir / "leafy/leafy.env")["LEAFY_SITE"], SITE)
+
+    def test_generated_target_files_match_prometheus_file_sd_jobs(self):
+        config = yaml.safe_load((ROOT / "monitoring/prometheus/prometheus.aiops.yml").read_text(encoding="utf-8"))
+        jobs = {j["job_name"]: j for j in config["scrape_configs"]}
+        for job in setup.SCRAPE_TARGETS:
+            self.assertEqual(jobs[job]["file_sd_configs"][0]["files"], [f"/etc/prometheus/targets/{job}*.yml"])
+            # exporter 는 site 라벨을 직접 내지 않는다 -> 대상 파일의 site 가 시계열에 붙어야 한다
+            if job != setup.TELEMETRY_JOB:
+                self.assertFalse(jobs[job].get("honor_labels", False), job)
 
     def test_hmac_key_created_once_and_never_printed_or_overwritten(self):
         self.leafy()
