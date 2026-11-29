@@ -86,7 +86,7 @@ Fluentd 경고·오류(Loki 4xx 거부 포함) ─▶ @FLUENT_LOG ─▶ Loki {l
 |---|---|---|
 | Loki `max_line_size`(256KB) 초과 | Loki 400 → out_loki가 재시도 없이 버림 (실측 유실) | Fluentd에서 240KB로 맞춥니다. 큰 필드만 머리·꼬리·`Caused by:`를 남기고 `log_truncated`를 붙입니다. Loki 설정은 바꾸지 않았습니다. 328KB 로그가 245KB로 저장됐고 RCA 필드를 보존했습니다(실측) |
 | 그 밖의 Loki 4xx (7일보다 오래된 시각 등) | 조용한 유실 | `@FLUENT_LOG` → `{log_type="fluentd_internal"} \|= "failed to write post"`로 보임 (실측) |
-| Docker `fluentd-async` 기동 직후 종료 | 종료 시 미전송 큐 폐기 (moby `ForceStopAsyncSend=async`) | 기동 후 0.25초 안에 종료하면 0/5, 0.5초 이후 5/5. Leafy 독립 기동을 위해 async를 유지합니다. GC `docker logs`에는 남습니다(dual logging 확인). `fluentd-request-ack`로 연결 후 at-least-once |
+| Docker `fluentd-async` 기동 직후 종료 | 종료 시 미전송 큐 폐기 (moby `ForceStopAsyncSend=async`) | 기동 후 0.25초 안에 종료하면 0/5, 0.5초 이후 5/5. Leafy 독립 기동을 위해 async를 유지합니다. GC `docker logs`에는 남습니다(dual logging 확인). `fluentd-request-ack`는 끕니다(#104): 켜면 Fluentd가 응답하지 않는 동안 GC의 docker restart/stop이 멈춥니다(실측). 연결이 끊기는 순간 전송 중인 로그는 유실될 수 있습니다 |
 | JH 중단 | — | Docker 로그: GC Docker 데몬 메모리(이벤트 1,048,576개까지). Fluent Bit 경로: 디스크 버퍼(최대 1G/512M) |
 
 ## 3. JH PC 실행 절차

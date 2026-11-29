@@ -339,7 +339,7 @@ class ThrottleAutoExecuteTest(Phase2Base):
         processed = recovery_mod.run_due(self.main.record_store, self.main.executor,
                                          now=time.time() + 10_000)
         self.assertEqual(processed[0][2], store_mod.RECOVERED)
-        self.assertEqual(self.main.executor.snapshot(TARGET)["resources"]["cpu_quota"], 0)
+        self.assertEqual(self.main.executor.snapshot(TARGET)["resources"]["cpu_quota"], -1)  # 제한 없음 복원: Docker 는 -1 로 풀고 inspect 에 -1 로 보인다 (#103)
         self.assertIsNone(self.record(rid).timings()["service_recovery_sec"])
 
     def test_throttle_below_threshold_is_not_executed(self):

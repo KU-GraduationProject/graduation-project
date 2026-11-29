@@ -105,9 +105,10 @@ class FakeContainer:
     def update(self, **kw):
         self.fake.calls.append(("update", kw))
         if self.fake.update_applies:
-            if "cpu_quota" in kw:
+            # 실제 Docker update 처럼 0 은 "바꾸지 않음", -1 은 쿼터 해제(inspect 에 -1)로 처리한다.
+            if kw.get("cpu_quota"):
                 self.fake.doc["HostConfig"]["CpuQuota"] = kw["cpu_quota"]
-            if "cpu_period" in kw:
+            if kw.get("cpu_period"):
                 self.fake.doc["HostConfig"]["CpuPeriod"] = kw["cpu_period"]
 
 
@@ -394,14 +395,33 @@ class ThrottleTest(unittest.TestCase):
         self.assertIn("cpu_quota_not_applied", res.detail)
 
     def test_unthrottle_restores_original_quota(self):
-        """원래 쿼터가 제한 없음(0)이었다면 0으로 되돌려야 한다."""
-        ex, fake = make_executor(inspect_doc(resources={"CpuQuota": 0}))
+        """원래 쿼터가 제한 없음(0)이었다면 -1 을 보내 실제로 풀어야 한다 (Docker 는 0 을 무시)."""
+        ex, fake = make_executor(inspect_doc(resources={"CpuQuota": 0, "CpuPeriod": 0}))
         evidence = ex.snapshot("leafy-backend")
         ex.execute(THROTTLE, "leafy-backend", evidence)
         self.assertEqual(ex.snapshot("leafy-backend")["resources"]["cpu_quota"], 50000)
         res = ex.execute(UNTHROTTLE, "leafy-backend", evidence)
-        self.assertEqual(res.status, SUCCESS)
-        self.assertEqual(res.after["cpu_quota"], 0)
+        self.assertEqual(res.status, SUCCESS, res.detail)
+        self.assertEqual(res.after["cpu_quota"], -1)
+        self.assertEqual(fake.calls[-1], ("update", {"cpu_quota": -1}))
+
+    def test_unthrottle_accepts_unlimited_reported_as_minus_one(self):
+        """제한 없음이 이미 -1 로 보이면(수동 해제 등) 원래 값 0 과 같은 상태로 본다."""
+        ex, _ = make_executor(inspect_doc(resources={"CpuQuota": 0}))
+        evidence = ex.snapshot("leafy-backend")
+        ex.execute(THROTTLE, "leafy-backend", evidence)
+        ex._mutation_container("leafy-backend").update(cpu_quota=-1)
+        res = ex.execute(UNTHROTTLE, "leafy-backend", evidence)
+        self.assertEqual(res.status, SUCCESS, res.detail)
+
+    def test_unthrottle_unlimited_not_released_is_failure(self):
+        ex, fake = make_executor(inspect_doc(resources={"CpuQuota": 0}))
+        evidence = ex.snapshot("leafy-backend")
+        ex.execute(THROTTLE, "leafy-backend", evidence)
+        fake.update_applies = False
+        res = ex.execute(UNTHROTTLE, "leafy-backend", evidence)
+        self.assertEqual(res.status, FAILED)
+        self.assertIn("cpu_quota_not_restored:50000!=0", res.detail)
 
     def test_unthrottle_restores_preexisting_limit(self):
         ex, _ = make_executor(inspect_doc(resources={"CpuQuota": 80000}))

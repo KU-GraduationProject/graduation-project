@@ -464,17 +464,25 @@ class LocalDockerExecutor(Executor):
         want = (evidence.get("resources") or {})
         if "cpu_quota" not in want:
             return blocked(UNTHROTTLE, target, "evidence_missing_resources")
-        original_quota = want.get("cpu_quota") or 0      # 0 = 제한 없음
+        original_quota = want.get("cpu_quota") or 0
         if want.get("nano_cpus"):
             return blocked(UNTHROTTLE, target, "nanocpu_restore_unsupported")
         original_period = want.get("cpu_period")
         if original_period is None:
             return blocked(UNTHROTTLE, target, "evidence_missing_cpu_period")
         before = parse_resources(self._inspect(target))
-        self._mutation_container(target).update(cpu_quota=original_quota, cpu_period=original_period)
-        after = parse_resources(self._reload_inspect(target))
-        if (after.get("cpu_quota") != original_quota
-                or after.get("cpu_period") != original_period):
+        if original_quota <= 0:
+            # 원래 제한 없음. Docker update 는 0 을 "바꾸지 않음"으로 처리하므로 -1 로 풀어야 한다.
+            # 제한 없음은 inspect 에서 0 또는 -1 로 보이고, period 는 쿼터가 없으면 효과가 없어 비교하지 않는다.
+            self._mutation_container(target).update(cpu_quota=-1)
+            after = parse_resources(self._reload_inspect(target))
+            restored = (after.get("cpu_quota") or 0) <= 0
+        else:
+            self._mutation_container(target).update(cpu_quota=original_quota, cpu_period=original_period)
+            after = parse_resources(self._reload_inspect(target))
+            restored = (after.get("cpu_quota") == original_quota
+                        and after.get("cpu_period") == original_period)
+        if not restored:
             return failed(UNTHROTTLE, target,
                           f"cpu_quota_not_restored:{after.get('cpu_quota')}!={original_quota}",
                           before=before, after=after)
