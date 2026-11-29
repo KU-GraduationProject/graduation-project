@@ -383,10 +383,20 @@ class RemoteExecutor(Executor):
                     or after.get("container_id") == after.get("old_container_id")
                     or after.get("requires_rebinding") is not True):
                 return ExecutionResult(action, target, "UNKNOWN", detail="remote_new_container_identity_unconfirmed")
-        # Keep durable remote evidence/timings in the PC 1 record for recovery/audit.
+        # Preserve the primary outcome in the Agent record even when the
+        # composite recovery was unsuccessful.
+        evidence = document.get("evidence") or {}
+        after = {**result.get("after", {}), "remote": document}
+        follow_up = evidence.get("dependency_recovery")
+        if not recovery and state == "SUCCESS" and follow_up is not None:
+            follow_up_status = follow_up.get("status")
+            if follow_up_status != "SUCCESS":
+                overall = "FAILED" if follow_up_status == "FAILED" else "UNKNOWN"
+                return ExecutionResult(action, target, overall, False,
+                                       "backend_action_verified_dependency_recovery_" + overall.lower(),
+                                       evidence, after)
         return ExecutionResult(action, target, state, result.get("verified") is True,
-                               result.get("detail", ""), document.get("evidence", {}),
-                               {**result.get("after", {}), "remote": document})
+                               result.get("detail", ""), evidence, after)
 
     def execute(self, action, target, evidence):
         if action in DEPLOYMENT_ACTIONS or action in managed_registry.ACTIONS:

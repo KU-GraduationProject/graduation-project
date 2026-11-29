@@ -157,9 +157,48 @@ def build_bundle(args, inspect=docker_inspect):
             "controller_id": controller_id, "targets": targets}
 
 
-def allowlist(bundle):
+def agent_dependencies(bundle, entries, inspect):
+    if not entries:
+        return {}
+    backend = next(target for target in bundle["targets"] if target["service"] == "backend")
+    workload_names = {target["name"] for target in bundle["targets"]}
+    seen = set()
+    dependencies = []
+    for entry in entries:
+        name, _, operations = entry.partition("=")
+        name = check_name(name, "--agent-dependency 컨테이너 이름")
+        if name.lower() in seen or name in workload_names:
+            raise SetupError(f"{name}: Agent 대상과 겹치거나 중복된 의존 컨테이너")
+        on_restart, _, on_recreate = operations.partition(",")
+        if on_restart not in ("verify", "restart") or on_recreate not in ("recreate", "restart"):
+            raise SetupError("--agent-dependency 형식은 NAME=verify,recreate 또는 NAME=restart,restart")
+        row = inspect(name)
+        if (row.get("Name", "").lstrip("/") != name or not CID.fullmatch(row.get("Id") or "")
+                or not IMAGE.fullmatch(row.get("Image") or "")):
+            raise SetupError(f"{name}: 정확한 컨테이너 이름과 전체 Docker ID가 필요하다")
+        labels = (row.get("Config") or {}).get("Labels") or {}
+        compose_labels = {label: labels.get(label) for label in
+                          ("com.docker.compose.project", "com.docker.compose.service")}
+        if not all(isinstance(value, str) and value.strip() for value in compose_labels.values()):
+            raise SetupError(f"{name}: Compose project와 service 라벨이 필요하다")
+        mode = (row.get("HostConfig") or {}).get("NetworkMode") or ""
+        shares_parent = mode in {f"container:{backend[key]}" for key in ("name", "container_id")}
+        if mode.startswith("container:") and not shares_parent:
+            raise SetupError(f"{name}: 현재 backend와 네트워크 네임스페이스를 공유해야 한다")
+        if (on_recreate == "recreate") != shares_parent:
+            raise SetupError(f"{name}: backend 네임스페이스를 공유하는 경우에만 recreate를 지정한다")
+        if (on_restart == "verify") != shares_parent:
+            raise SetupError(f"{name}: backend 네임스페이스를 공유하면 기존 재부착을 verify로 확인한다")
+        seen.add(name.lower())
+        dependencies.append({"name": name, "image_id": row["Image"], "labels": compose_labels,
+                             "shares_parent_network": shares_parent,
+                             "on_restart": on_restart, "on_recreate": on_recreate})
+    return {backend["name"]: dependencies}
+
+
+def allowlist(bundle, dependencies=None):
     return {"controller_id": bundle["controller_id"], "agent_id": bundle["agent_id"],
-            "site": bundle["site"], "source": bundle["source"],
+            "site": bundle["site"], "source": bundle["source"], "dependencies": dependencies or {},
             "targets": {t["name"]: {k: t[k] for k in ("container_id", "image_id", "labels", "actions",
                                                       "isolate_networks", "preserve_networks")}
                         for t in bundle["targets"]}}
@@ -255,8 +294,9 @@ def run_leafy(args, inspect=docker_inspect):
     bundle = build_bundle(args, inspect)
     out = Path(args.out or f"split-setup/{bundle['site']}/leafy")
     agent_dir = Path(args.agent_dir)
+    dependencies = agent_dependencies(bundle, args.agent_dependency, inspect)
     written = [
-        write(agent_dir / "allowlist.yml", as_yaml(allowlist(bundle)), force=args.force),
+        write(agent_dir / "allowlist.yml", as_yaml(allowlist(bundle, dependencies)), force=args.force),
         write(out / "telemetry-config.json", json.dumps(telemetry_config(bundle), indent=2) + "\n"),
         write(out / "leafy.env", env_lines({"AIOPS_TAILSCALE_IP": bundle["aiops_ip"], "LEAFY_SITE": bundle["site"],
                                             "LEAFY_TAILSCALE_IP": bundle["leafy_ip"]})),
@@ -312,6 +352,8 @@ def parser():
     leafy.add_argument("--controller-id", default="pc1")
     leafy.add_argument("--container", action="append", metavar="SERVICE=NAME",
                        help="기본 backend=leafy-backend frontend=leafy-frontend minio=leafy-minio")
+    leafy.add_argument("--agent-dependency", action="append", metavar="NAME=ON_RESTART,ON_RECREATE",
+                       help="실제 observer 컨테이너 이름으로 Agent 후속 조치를 등록 (반복 가능, 기본 비활성)")
     leafy.add_argument("--isolate-network", action="append", metavar="NAME", help="ISOLATE가 끊을 업무 네트워크")
     leafy.add_argument("--preserve-network", action="append", metavar="NAME", help="ISOLATE 중에도 남길 관리 네트워크")
     leafy.add_argument("--agent-dir", default=str(REPO / "deploy/leafy-pc/remediation-agent"))

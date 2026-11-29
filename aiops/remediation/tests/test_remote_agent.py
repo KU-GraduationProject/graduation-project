@@ -222,6 +222,70 @@ class AuthorizationTest(unittest.TestCase):
         self.factory.assert_not_called()
 
 
+class DependencyRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        setup_case(self)
+        settings = config().model_dump()
+        settings["dependencies"] = {TARGET: [{
+            "name": "fixture-enricher", "image_id": IMAGE, "labels": {
+                "com.docker.compose.service": "enricher", "com.docker.compose.project": "fixture-observer"},
+            "on_restart": "restart", "on_recreate": "restart", "shares_parent_network": False,
+        }]}
+        self.service.config = AgentConfig.model_validate(settings)
+
+    def test_restart_runs_follow_up_with_durable_parent_success_and_replay_is_read_only(self):
+        before = [{"name": "fixture-enricher", "snapshot": {"container_id": "c" * 64}}]
+
+        def process(client, rules, captured, action, parent_id, expiry, *, on_result):
+            self.assertIs(client, self.fake)
+            self.assertEqual((action, parent_id, captured), ("RESTART", CID, before))
+            persisted = self.ledger.get("r1", TARGET)
+            self.assertEqual(persisted["state"], "EXECUTING")
+            self.assertEqual(persisted["execution"]["status"], "SUCCESS")
+            on_result({"name": rules[0].name, "status": "SUCCESS"})
+            self.assertEqual(self.ledger.get("r1", TARGET)["evidence"]["dependency_recovery"]["results"],
+                             [{"name": rules[0].name, "status": "SUCCESS"}])
+
+        with patch("agent.service.capture_dependencies", return_value=before) as capture, \
+                patch("agent.service.apply_dependencies", side_effect=process) as apply:
+            first = send(self, command("RESTART")).json()
+            retry = send(self, command("RESTART")).json()
+        self.assertEqual(first, retry)
+        self.assertEqual(first["evidence"]["dependency_recovery"]["status"], "SUCCESS")
+        self.assertEqual(self.fake.calls, ["restart"])
+        capture.assert_called_once()
+        apply.assert_called_once()
+
+    def test_uncertain_observer_outcome_retains_lease_and_controller_does_not_report_recovery(self):
+        def process(*args, on_result):
+            on_result({"name": "fixture-enricher", "status": "UNKNOWN", "detail": "test_interruption"})
+
+        with patch("agent.service.capture_dependencies", return_value=[]), \
+                patch("agent.service.apply_dependencies", side_effect=process):
+            record = send(self, command("RESTART")).json()
+        self.assertEqual(record["state"], "SUCCESS")
+        self.assertTrue(record["execution"]["verified"])
+        self.assertEqual(record["evidence"]["dependency_recovery"]["status"], "UNKNOWN")
+        result = RemoteExecutor("https://pc2.test.ts.net", KEY, client=self.client).result_from_status(
+            record, "RESTART", TARGET, "r1")
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.after["remote"]["execution"]["status"], "SUCCESS")
+        self.assertEqual(send(self, command("RESTART", rid="next")).status_code, 409)
+
+    def test_failed_or_disabled_parent_does_not_touch_dependencies(self):
+        self.service.mode = "disabled"
+        with patch("agent.service.capture_dependencies", return_value=[]) as capture, \
+                patch("agent.service.apply_dependencies") as apply:
+            self.assertEqual(send(self, command("RESTART")).json()["state"], "SKIPPED")
+            capture.assert_not_called()
+            self.service.mode = "live"
+            self.fake.restart_effect = lambda: None
+            self.assertEqual(send(self, command("RESTART", rid="failed")).json()["state"], "FAILED")
+            capture.assert_called_once()
+            apply.assert_not_called()
+
+
 class IdempotencyTest(unittest.TestCase):
     def setUp(self):
         setup_case(self)

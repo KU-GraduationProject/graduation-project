@@ -246,10 +246,11 @@ class DeploymentExecutor(Executor):
     name = "deployment"
     changes_system = True
 
-    def __init__(self, client=None, config_path=None, clock=time.time, sleep=time.sleep):
+    def __init__(self, client=None, config_path=None, clock=time.time, sleep=time.sleep, *, durable_lease=False):
         self._client = client
         self.config_path = config_path
         self.clock, self.sleep = clock, sleep
+        self._durable_lease = durable_lease
         self._attempts, self._leases, self._lock = set(), {}, threading.Lock()
 
     @property
@@ -560,10 +561,12 @@ class DeploymentExecutor(Executor):
             with self._lock:
                 if key in self._attempts:
                     return ExecutionResult(action, target, "UNKNOWN", detail="deployment_already_attempted_query_record")
-                if target in self._leases:
-                    raise DeploymentError("target_has_unresolved_deployment")
+                # Remote execution has already claimed this target in the Agent's SQLite ledger.
+                if not self._durable_lease:
+                    if target in self._leases:
+                        raise DeploymentError("target_has_unresolved_deployment")
+                    self._leases[target] = record.remediation_id
                 self._attempts.add(key)
-                self._leases[target] = record.remediation_id
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", record.remediation_id):
                 raise DeploymentError("invalid_deployment_record_id")
             retained_name = target + "--retained-" + record.remediation_id[:24]
