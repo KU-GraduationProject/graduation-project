@@ -1,0 +1,89 @@
+# ⚠ 자동 생성 파일 — 손으로 고치지 말 것. 2차 V2 룰팩 분리 구성 모드 (#93)
+# 재생성: python tools/rulepack/generate_v2_split.py --bundle <aiops-bundle.json>  (검사: --check)
+# 제외: V2UnauthorizedDataTransfer/V2UnauthorizedTransferEarly: existing UnauthorizedDataTransfer/UnauthorizedTransferEarly (Pipeline rulegen, same allowlist) already cover the same split events
+# 제외: DBConnectionLimit: host jsonlog has no "FATAL:" text prefix, and F2-c is BLOCKED on the Windows host PostgreSQL 17
+groups:
+- name: scenario-v2-split-metrics
+  interval: 5s
+  rules:
+  - alert: V2DBReadSurge
+    expr: sum(rate(pg_stat_database_tup_returned{datname="leafy", job="postgres-exporter",
+      site="gc-pc"}[2m])) > 10000
+    for: 30s
+    labels:
+      site: gc-pc
+      source: gc-pc-host-pg
+      service: db
+      runtime: host
+      target: leafy-host-pg
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-host-pg
+      summary: V2DBReadSurge
+      description: Database rows visited per second, not rows exfiltrated. Backup
+        can also match.
+  - alert: CpuSaturationWithoutTraffic
+    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total",site="gc-pc"}[30s])
+      * on(id) group_left(name) container_name_info{name="leafy-frontend",site="gc-pc"})
+      > 0.5) and on() (sum(rate(nginx_http_requests_total{job="nginx-exporter", site="gc-pc"}[1m]))
+      <= 1.5 * sum(rate(nginx_http_requests_total{job="nginx-exporter", site="gc-pc"}[30m]
+      offset 2m)) + 1)
+    for: 2m
+    labels:
+      site: gc-pc
+      source: gc-pc-docker
+      service: frontend
+      runtime: container
+      target: leafy-frontend
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-frontend
+      summary: CpuSaturationWithoutTraffic
+      description: Container CPU >0.5 core for 2m while nginx request rate did not
+        increase (process-driven load suspect).
+  - alert: CpuSaturationWithoutTraffic
+    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total",site="gc-pc"}[30s])
+      * on(id) group_left(name) container_name_info{name="leafy-backend",site="gc-pc"})
+      > 0.5) and on() (sum(rate(nginx_http_requests_total{job="nginx-exporter", site="gc-pc"}[1m]))
+      <= 1.5 * sum(rate(nginx_http_requests_total{job="nginx-exporter", site="gc-pc"}[30m]
+      offset 2m)) + 1)
+    for: 2m
+    labels:
+      site: gc-pc
+      source: gc-pc-docker
+      service: backend
+      runtime: container
+      target: leafy-backend
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-backend
+      summary: CpuSaturationWithoutTraffic
+      description: Container CPU >0.5 core for 2m while nginx request rate did not
+        increase (process-driven load suspect).
+  - alert: CpuSaturationWithoutTraffic
+    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total",site="gc-pc"}[30s])
+      * on(id) group_left(name) container_name_info{name="leafy-minio",site="gc-pc"})
+      > 0.5) and on() (sum(rate(nginx_http_requests_total{job="nginx-exporter", site="gc-pc"}[1m]))
+      <= 1.5 * sum(rate(nginx_http_requests_total{job="nginx-exporter", site="gc-pc"}[30m]
+      offset 2m)) + 1)
+    for: 2m
+    labels:
+      site: gc-pc
+      source: gc-pc-docker
+      service: minio
+      runtime: container
+      target: leafy-minio
+      severity: warning
+      category: security
+      rulepack: scenario-v2
+    annotations:
+      container: leafy-minio
+      summary: CpuSaturationWithoutTraffic
+      description: Container CPU >0.5 core for 2m while nginx request rate did not
+        increase (process-driven load suspect).

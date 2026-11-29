@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "mode": "split",
+  "site": "gc-pc",
+  "source": "gc-pc-docker",
+  "thresholds": {
+    "external_connections": 3,
+    "internal_endpoints": 6,
+    "login_failures": 6,
+    "dependency_errors": 5,
+    "db_rows_per_second": 10000
+  },
+  "targets": {
+    "frontend": "leafy-frontend",
+    "backend": "leafy-backend",
+    "minio": "leafy-minio"
+  },
+  "network": {
+    "observer": "network-observer",
+    "observer_instance": null
+  },
+  "host_postgres": {
+    "site": "gc-pc",
+    "source": "gc-pc-host-pg",
+    "target": "leafy-host-pg"
+  },
+  "exporters": {
+    "nginx": {
+      "job": "nginx-exporter"
+    },
+    "postgres": {
+      "job": "postgres-exporter",
+      "database": "leafy"
+    }
+  }
+}
