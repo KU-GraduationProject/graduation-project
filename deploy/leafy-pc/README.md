@@ -106,7 +106,7 @@ JH 쪽에서는 [REMOTE_DEPLOYMENT.md §3](../../docs/remote/REMOTE_DEPLOYMENT.m
 ```powershell
 docker compose up -d                                         # back/deploy 에서. logging 변경은 컨테이너 재생성이 필요
 docker inspect <backend 컨테이너> --format "{{json .HostConfig.LogConfig}}"
-# 정상: {"Type":"fluentd","Config":{"fluentd-address":"100.x.y.z:24224","fluentd-async":"true","fluentd-request-ack":"true",...,"tag":"backend"}}
+# 정상: {"Type":"fluentd","Config":{"fluentd-address":"100.x.y.z:24224","fluentd-async":"true","fluentd-request-ack":"false",...,"tag":"backend"}}
 docker logs <backend 컨테이너> --tail 3
 # 정상: {"timestamp":"...+09:00","level":"INFO","logger":...} 형태의 JSON (dual logging으로 로컬에서도 보입니다)
 ```

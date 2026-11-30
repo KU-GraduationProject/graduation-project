@@ -22,8 +22,12 @@ x-aiops-log-opts: &aiops-log-opts
   #   유실분은 이 PC에서 docker logs 로 확인한다 (Docker 20.10+ dual logging, 실측 확인).
   #   연결 후 AIOps PC가 끊긴 동안은 Docker 데몬 메모리(fluentd-buffer-limit, 기본 1048576 이벤트)에 쌓았다가 재전송한다.
   fluentd-async: "true"
-  # Fluentd가 받았다고 응답해야 보낸 것으로 친다 (연결된 뒤의 at-least-once). 문서에는 없고 moby 소스에 있는 옵션, 실측 동작 확인
-  fluentd-request-ack: "true"
+  # false: Fluentd의 수신 응답(ack)을 기다리지 않는다 (#104).
+  #   true면 at-least-once지만, AIOps PC Fluentd가 응답하지 않는 동안(재시작·Tailscale 경로 변경·절전)
+  #   이 PC의 docker restart/stop이 응답이 올 때까지 멈춘다. 실측(Docker 29.0.1, 수신기 일시정지): true는 40초 넘게 멈추고
+  #   수신기가 살아나야 풀림, false는 3초에 끝나고 수신기 복구 뒤 로그가 다시 들어온다. 11-29 측정 PC에서 이 멈춤으로 Docker Desktop을 재시작했다.
+  #   대가: 연결이 끊기는 순간 전송 중이던 로그는 유실될 수 있다. 유실분은 이 PC에서 docker logs 로 확인한다.
+  fluentd-request-ack: "false"
   # 기본은 초 단위 시각이라 같은 초 안의 순서가 사라진다. Network Event·인증 로그와 시간 상관분석에 필요하다.
   fluentd-sub-second-precision: "true"
   # 로그 전송이 밀려도 애플리케이션 stdout 쓰기가 막히지 않게 한다. 버퍼(4m)를 넘으면 그 로그는 버려진다.
