@@ -194,6 +194,19 @@ class ScoreTest(unittest.TestCase):
         self.assertFalse(sc["target_hallucinated"])
         self.assertIsNone(sc["target_match"])          # 레지스트리 대상이 서술형이라 일치 채점 제외
 
+    def test_validated_recommendation_counts_for_ideal_action(self):
+        """2차 권장 조치(실행 안 함, #109): 최종은 NOTIFY(현재 대체 정답), 이상 조치는 권장 조치로 채점."""
+        rec = dict(self.result(proposed_action="BLOCK_PATH", recommended_action="BLOCK_PATH",
+                               action_parameters={"path": "/api/plants/search"}), scenario_id="s1_a_input_attack")
+        sc = harness.score(rec)
+        self.assertTrue(sc["action_correct"])
+        self.assertTrue(sc["action_ideal_correct"])
+
+    def test_rejected_recommendation_does_not_count_for_ideal_action(self):
+        rec = dict(self.result(proposed_action="BLOCK_PATH", recommendation_reason="parameter_not_offered:path"),
+                   scenario_id="s1_a_input_attack")
+        self.assertFalse(harness.score(rec)["action_ideal_correct"])
+
     def test_multi_step_ideal(self):
         rec = {"scenario_id": "s2_e_db_bulk_read", "result": self.result(action_type="ISOLATE",
                action_targets=["leafy-backend"], target_validation="validated")["result"]}

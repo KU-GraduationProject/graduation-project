@@ -55,6 +55,7 @@ from collector.network import NetworkContext  # noqa: E402
 from collector.rules import RuleContext  # noqa: E402
 from config import settings  # noqa: E402
 from correlation import to_instant  # noqa: E402
+from identity import FIELDS as IDENTITY_KEYS, UNKNOWN, ObservationIdentity  # noqa: E402
 from prompt.builder import make_builder  # noqa: E402
 from prompt.builder_v2 import est_tokens  # noqa: E402
 from schemas.llm_output import LLMAnalysisResult, output_schema, parse_analysis  # noqa: E402
@@ -116,6 +117,10 @@ def build_inputs(fx: dict) -> dict:
             events=tuple(net.get("events") or ()), errors=tuple(net.get("errors") or ()),
             skipped=net.get("skipped", 0), truncated=net.get("truncated", False))
     lq = obs.get("log_query")
+    # 관측 identity 가 있는 픽스처만 2차 조치 후보가 생긴다 (#109). 예전 픽스처는 1차 조치만 비교된다.
+    ident = obs.get("identity")
+    identity = (ObservationIdentity(**{k: v for k, v in ident.items() if k in IDENTITY_KEYS and v != UNKNOWN})
+                if ident else None)
     return {
         "alert": _alert_obj(alert),
         "metrics": obs.get("metrics", obs.get("prometheus")) or {},
@@ -126,6 +131,7 @@ def build_inputs(fx: dict) -> dict:
         "received_at": to_instant(obs["received_at"]) if obs.get("received_at") else None,
         "log_meta": ({"start": to_instant(lq["start"]), "end": to_instant(lq["end"]), "limit": lq.get("limit")}
                      if lq else None),
+        "identity": identity,
     }
 
 
@@ -150,7 +156,8 @@ def chat_request(prompt: dict, seed: int) -> dict:
         "model": EVAL_MODEL,
         "messages": [{"role": "system", "content": prompt["system"]},
                      {"role": "user", "content": prompt["user"]}],
-        "format": output_schema(prompt.get("evidence_ids"), prompt.get("target_values")),
+        "format": output_schema(prompt.get("evidence_ids"), prompt.get("target_values"),
+                                prompt.get("action_candidates")),
         "stream": False,
         "options": dict(LLM_OPTIONS, seed=seed),
     }
@@ -183,7 +190,8 @@ def run_one(fx: dict, builder: str, prompt: dict, rep: int, seed_base: int, chat
                                 done_reason=data.get("done_reason"),
                                 prompt_eval_count=data.get("prompt_eval_count"),
                                 num_ctx=LLM_OPTIONS["num_ctx"], num_predict=LLM_OPTIONS["num_predict"],
-                                target_values=prompt.get("target_values"))
+                                target_values=prompt.get("target_values"),
+                                action_candidates=prompt.get("action_candidates"))
     record = {
         "fixture": fx["_file"], "scenario_id": fx["scenario_id"], "variant_id": fx.get("variant_id"),
         "split": fx["_split"], "builder": builder, "rep": rep, "seed": seed,
@@ -221,6 +229,8 @@ def score(record: dict) -> dict:
     ideal = row["expected_action_ideal"].split("+")
     action = r["action_type"]
     proposed = r.get("proposed_action") or action      # NOTIFY 로 낮추기 전 LLM 이 고른 조치
+    # 이상 조치 채점: 검증을 통과한 2차 권장 조치(실행하지 않음)가 있으면 그것으로 본다 (#109)
+    ideal_action = r.get("recommended_action") or action
     expected_targets = _concrete_targets(row)
     out = {
         "expected": {"action_type": exp_action, "action_ideal": ideal, "threat_level": row["threat_level"],
@@ -229,7 +239,7 @@ def score(record: dict) -> dict:
         "valid": valid,
         # invalid 는 오답으로 센다 (분석 실패를 맞힌 것으로 치지 않는다)
         "action_correct": valid and action == exp_action,
-        "action_ideal_correct": valid and action in ideal,
+        "action_ideal_correct": valid and ideal_action in ideal,
         "threat_correct": valid and r["threat_level"] == row["threat_level"],
         "class_correct": valid and r["incident_class"] == row["incident_class"],
         "evidence_cited": valid and bool(r["evidence"]),

@@ -33,7 +33,8 @@ class TestPairing(unittest.TestCase):
     def test_build_from_contexts_rejects_answer_keys(self):
         ok = {"received_at": at(1), "alert": {"labels": {"alertname": "MinioDown"}, "startsAt": at(0.5)},
               "container": "leafy-minio", "rule": None, "metrics": {}, "logs": [], "log_query": None,
-              "network": None, "builder": "v2", "identity_status": "resolved"}
+              "network": None, "builder": "v2", "identity_status": "resolved",
+              "identity": {"service": "minio", "runtime": "container", "target": "leafy-minio"}}
         bad = dict(ok, received_at=at(2), metrics={"threat_level": "high"})
         with tempfile.TemporaryDirectory() as d:
             ctx_dir = os.path.join(d, "ctx")

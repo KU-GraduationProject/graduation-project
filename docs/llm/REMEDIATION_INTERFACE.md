@@ -59,6 +59,24 @@ LLM은 무엇을(action_type)·어디에(대상)만 추천한다. `action_risk`�
 | `incident_class` | 그대로 | 기록(`RemediationRecord.incident_class`) | |
 | `analysis_status` | 그대로 | invalid면 정책 엔진이 NOTIFY로 판단 | |
 
+### 4.1 2차 조치: 권장 전용 (#109)
+
+설계안 2차 action_type 11개(BLOCK_EGRESS, BLOCK_PATH, RATE_LIMIT, MAINTENANCE_MODE, REVOKE_SESSION,
+DISABLE_FEATURE, DISABLE_DB_ROLE, RESTRICT_BUCKET, DISABLE_KEY, RESTART_HOST_SVC, CLEAN_DISK)는 LLM이 고를 수 있지만
+**Remediation `/action`으로 보내지 않는다.** 분리 환경에서 대상 쪽 준비(앱 관리자 API, nginx 관리 include,
+MinIO 앱 계정, 호스트 워커, 비공개 대상 설정)가 없어 실행할 수 없기 때문이다.
+
+- 후보: `prompt/builder_v2.py`가 관측 identity(service·runtime, `schemas/actions.RECOMMEND_SCOPE`)에 맞고
+  파라미터 후보가 현재 증거에 모두 있는 조치만 `RECOMMEND-ONLY ACTIONS` 섹션에 보여 준다.
+  path는 LOGS의 요청 경로(쿼리 제외, nginx 경로 형식), account_id·role_id는 LOGS의 계정 값,
+  목적지 tuple은 ALERT 라벨, burst는 정책 값(10·20·50). feature_id·bucket·key는 출처가 없어 후보가 생기지 않는다.
+- 출력: `action_parameters`(키·타입은 `schemas/actions.ACTION_PARAMETERS`, Remediation 실행기 이름과 같음).
+- 검증(`schemas/recommend.py`): 후보 조치인지, 키·타입·값이 후보와 같은지, 값의 근거 증거 ID를 evidence에 인용했는지,
+  대상이 관측 target인지. 통과하면 `action_type=NOTIFY` + `recommended_action`·`action_parameters`,
+  실패하면 `NOTIFY` + `recommendation_reason`. 프롬프트에 없는 증거 ID 인용은 분석 무효다.
+- 평가: `eval/harness.score`의 이상 조치 정확도는 `recommended_action`이 있으면 그것으로 채점한다.
+- 후속: #89 활성화가 끝나면 준비된 조치부터 실행 제안(`build_proposal`)으로 다시 연결한다.
+
 ## 5. 맞지 않던 곳 (조사 시점)
 
 | # | 내용 | 영향 | 이번 처리 |

@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from prompt.builder import SYSTEM_PROMPT as LEGACY_SYSTEM_PROMPT  # noqa: E402
 from prompt.builder_v2 import SYSTEM_PROMPT_V2  # noqa: E402
-from schemas.actions import ACTION_TYPES  # noqa: E402
+from schemas.actions import ACTION_PARAMETERS, ACTION_TYPES, RECOMMEND_ACTIONS, RECOMMEND_SCOPE  # noqa: E402
 from schemas.llm_output import output_schema, parse_analysis  # noqa: E402
 
 POLICY = os.path.join(os.path.dirname(__file__), "..", "..", "policy", "remediation_policy.yml")
@@ -40,6 +40,21 @@ class ActionTypesTest(unittest.TestCase):
                          {"REVOKE_SESSION", "DISABLE_FEATURE", "UNLOCK_ACCOUNT", "ENABLE_FEATURE"} | managed)
         self.assertIn("SCALE", policy["unsupported"])
         self.assertNotIn("SCALE", ACTION_TYPES)
+
+    def test_recommend_actions_are_policy_actions_outside_llm_execution(self):
+        """2차 조치(권장 전용, #109)는 정책·Controller 에 있는 이름이고 1차 실행 어휘와 겹치지 않는다."""
+        with open(POLICY, encoding="utf-8") as fh:
+            policy = yaml.safe_load(fh)
+        import runpy
+        from pathlib import Path
+        registry = runpy.run_path(str(Path(__file__).resolve().parents[2] / "remediation/executor/managed_registry.py"))
+        self.assertLessEqual(set(RECOMMEND_ACTIONS), set(policy["actions"]))
+        self.assertLessEqual(set(RECOMMEND_ACTIONS), registry["ACTIONS"] | {"REVOKE_SESSION", "DISABLE_FEATURE"})
+        self.assertTrue(set(RECOMMEND_ACTIONS).isdisjoint(registry["RESTORE_ACTIONS"]))
+        self.assertTrue(set(RECOMMEND_ACTIONS).isdisjoint(ACTION_TYPES))
+        self.assertEqual(set(ACTION_PARAMETERS), set(RECOMMEND_ACTIONS))
+        scoped = {a for acts in RECOMMEND_SCOPE.values() for a in acts}
+        self.assertEqual(scoped, set(RECOMMEND_ACTIONS))
 
     def test_output_schema_uses_the_list(self):
         self.assertEqual(output_schema()["properties"]["action_type"]["enum"], list(ACTION_TYPES))

@@ -3,7 +3,7 @@
 
 CONTEXT_CAPTURE_DIR 가 있을 때만 analyze_alerts 가 경보별로 수집 결과를 JSON 으로 남긴다.
 키는 eval/harness.py 가 읽는 observations 형식과 같다:
-  received_at, container, rule, metrics, logs, log_query, network (+ alert, builder, identity_status)
+  received_at, container, rule, metrics, logs, log_query, network (+ alert, builder, identity_status, identity)
 
 pipeline 은 시나리오를 모르므로 시나리오 id·변형·정답을 넣지 않는다. 시나리오 쪽 도구
 (scenarios/v2/fixtures.py pair)가 실행 기록과 시각으로 짝지어 픽스처를 만든다.
@@ -49,7 +49,7 @@ def mask_line(line: str) -> str:
 
 
 def build_context(alert, received_at, container, rule, metrics, logs, log_meta, network,
-                  builder, identity_status) -> dict:
+                  builder, identity_status, identity=None) -> dict:
     return {
         "received_at": _iso(received_at),
         "alert": {"status": alert.status, "labels": alert.labels.model_dump(exclude_none=True),
@@ -67,6 +67,8 @@ def build_context(alert, received_at, container, rule, metrics, logs, log_meta, 
                     "skipped": network.skipped, "truncated": network.truncated},
         "builder": builder,
         "identity_status": identity_status,
+        # 2차 조치 후보는 관측 service·runtime 으로 정한다 (prompt/builder_v2._recommend_section)
+        "identity": identity.to_dict() if identity is not None else None,
     }
 
 

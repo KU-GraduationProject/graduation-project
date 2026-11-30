@@ -15,6 +15,10 @@ threat_level / confidence 의 이름·의미는 바꾸지 않는다.
 invalid 사유 코드: truncated, parse_error, missing_field:<f>, invalid_enum:<f>,
 invalid_type:<f>, unknown_evidence:<id>
 
+2차 조치(권장 전용, #109)는 schemas/recommend.py 가 후보·파라미터·근거를 검사한 뒤 항상 NOTIFY 로 보낸다.
+통과하면 recommended_action·action_parameters, 실패하면 recommendation_reason 을 남긴다.
+1차 조치는 action_parameters 를 쓰지 않는다 (실행 세부값은 정책 소유) — LLM 이 보내도 비운다.
+
 조치 대상 형식(관측 target 이름 | account:<id>)이 틀리면 분석 무효다(invalid_enum:action_targets).
 형식은 맞지만 증거에 근거가 없으면(schemas/targets.py) analysis_status 는 valid 로 두고
 NOTIFY 로 낮춘 뒤 target_validation=downgraded, target_reason, proposed_action 을 남긴다.
@@ -28,13 +32,15 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from schemas.actions import ACTION_TYPES, INCIDENT_CLASSES, NO_TARGET_ACTIONS, TARGET_PATTERN, THREAT_LEVELS
+from schemas.actions import (ACTION_PARAMETERS, ACTION_TYPES, INCIDENT_CLASSES, LLM_ACTION_TYPES, NO_TARGET_ACTIONS,
+                             RECOMMEND_ACTIONS, TARGET_PATTERN, THREAT_LEVELS)
+from schemas.recommend import validate_recommendation
 from schemas.targets import candidates, validate_targets
 
 ROOT_CAUSE_MAX = 400
 MAX_EVIDENCE = 5
 
-ActionType = Literal[ACTION_TYPES]
+ActionType = Literal[LLM_ACTION_TYPES]
 ActionTarget = Annotated[str, Field(pattern=TARGET_PATTERN)]
 IncidentClass = Literal[INCIDENT_CLASSES]
 ThreatLevel = Literal[THREAT_LEVELS]
@@ -44,6 +50,9 @@ LLM_FIELDS = ("root_cause", "incident_class", "action_type", "action_targets", "
               "threat_level", "evidence", "confidence")
 
 TARGET_VALIDATIONS = ("validated", "downgraded", "not_applicable", "unchecked")
+# 파서가 채우는 메타데이터. LLM 이 보내도 버린다.
+PARSER_FIELDS = ("analysis_status", "invalid_reasons", "target_validation", "target_reason", "proposed_action",
+                 "recommended_action", "recommendation_reason")
 
 
 class LLMAnalysisResult(BaseModel):
@@ -63,6 +72,8 @@ class LLMAnalysisResult(BaseModel):
     threat_level: ThreatLevel
     evidence: list[str] = Field(max_length=MAX_EVIDENCE)   # 프롬프트 증거 ID
     confidence: float = Field(ge=0.0, le=1.0)               # 기록용. 자동 실행 근거 아님
+    # 2차 조치 파라미터 (schemas/recommend.py 가 후보와 대조). v2 프롬프트 출력 스키마에서는 필수
+    action_parameters: dict = Field(default_factory=dict)
 
     analysis_status: Literal["valid", "invalid"] = "valid"
     invalid_reasons: list[str] = []
@@ -70,6 +81,8 @@ class LLMAnalysisResult(BaseModel):
     target_validation: Literal[TARGET_VALIDATIONS] = "unchecked"
     target_reason: str | None = None
     proposed_action: str | None = None   # NOTIFY 로 낮추기 전 LLM 이 고른 조치
+    recommended_action: str | None = None     # 검증을 통과한 2차 조치 (실행하지 않는 권장)
+    recommendation_reason: str | None = None  # 2차 조치 검증 실패 사유
 
     @classmethod
     def invalid(cls, reasons: list[str], detail: str = "") -> "LLMAnalysisResult":
@@ -84,15 +97,30 @@ class LLMAnalysisResult(BaseModel):
         return cls.model_construct(
             root_cause=text[:ROOT_CAUSE_MAX], incident_class=None, action_type="NOTIFY",
             action_targets=[], target_evidence=[], threat_level="medium", evidence=[], confidence=0.0,
-            analysis_status="invalid", invalid_reasons=list(reasons),
-            target_validation="not_applicable", target_reason=None, proposed_action=None)
+            action_parameters={}, analysis_status="invalid", invalid_reasons=list(reasons),
+            target_validation="not_applicable", target_reason=None, proposed_action=None,
+            recommended_action=None, recommendation_reason=None)
 
 
-def output_schema(evidence_ids: list[str] | None = None, target_values: dict | None = None) -> dict:
+def _parameters_schema(action_candidates: dict) -> dict:
+    """제공된 2차 조치 파라미터 후보의 합집합. 조치별 키 조합은 parse_analysis 가 검사한다."""
+    values = {}
+    for action, offered in action_candidates.items():
+        for key, by_value in offered.items():
+            kind = "integer" if ACTION_PARAMETERS[action][key] is int else "string"
+            values.setdefault(key, {"type": kind, "enum": []})["enum"].extend(
+                v for v in by_value if v not in values[key]["enum"])
+    return {"type": "object", "properties": values, "additionalProperties": False}
+
+
+def output_schema(evidence_ids: list[str] | None = None, target_values: dict | None = None,
+                  action_candidates: dict | None = None) -> dict:
     """
     Ollama /api/chat format 에 넘기는 JSON 스키마. 증거 ID 를 알면 enum 으로 제한하고,
     대상 후보(target_values)를 알면 action_targets 도 그 값으로 제한한다. 대상은 최대 1개
     (Remediation 실행기는 관측 target 하나만 받는다).
+    action_candidates(v2 프롬프트)가 있으면 action_type 에 제공된 2차 조치만 더하고
+    action_parameters 를 필수로 둔다. legacy 프롬프트(None)는 1차 조치만 낼 수 있다.
     """
     evidence_item = {"type": "string"}
     if evidence_ids:
@@ -103,21 +131,21 @@ def output_schema(evidence_ids: list[str] | None = None, target_values: dict | N
         # 후보가 없으면 대상을 낼 수 없다 — 빈 배열만 가능
         targets = ({"type": "array", "items": {"type": "string", "enum": values}, "maxItems": 1}
                    if values else {"type": "array", "maxItems": 0})
-    return {
-        "type": "object",
-        "properties": {
-            "root_cause": {"type": "string", "maxLength": ROOT_CAUSE_MAX},
-            "incident_class": {"type": "string", "enum": list(INCIDENT_CLASSES)},
-            "action_type": {"type": "string", "enum": list(ACTION_TYPES)},
-            "action_targets": targets,
-            "target_evidence": {"type": "array", "items": evidence_item, "maxItems": MAX_EVIDENCE},
-            "threat_level": {"type": "string", "enum": list(THREAT_LEVELS)},
-            "evidence": {"type": "array", "items": evidence_item, "maxItems": MAX_EVIDENCE},
-            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-        },
-        "required": list(LLM_FIELDS),
-        "additionalProperties": False,
+    properties = {
+        "root_cause": {"type": "string", "maxLength": ROOT_CAUSE_MAX},
+        "incident_class": {"type": "string", "enum": list(INCIDENT_CLASSES)},
+        "action_type": {"type": "string", "enum": list(ACTION_TYPES) + list(action_candidates or ())},
+        "action_targets": targets,
+        "target_evidence": {"type": "array", "items": evidence_item, "maxItems": MAX_EVIDENCE},
+        "threat_level": {"type": "string", "enum": list(THREAT_LEVELS)},
+        "evidence": {"type": "array", "items": evidence_item, "maxItems": MAX_EVIDENCE},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
     }
+    required = list(LLM_FIELDS)
+    if action_candidates is not None:
+        properties["action_parameters"] = _parameters_schema(action_candidates)
+        required.append("action_parameters")
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
 
 
 def _reason(err: dict) -> str:
@@ -144,11 +172,13 @@ def truncation_reason(done_reason: str | None, prompt_eval_count: int | None,
 def parse_analysis(content: str | None, *, evidence_ids: list[str] | None,
                    done_reason: str | None = None, prompt_eval_count: int | None = None,
                    num_ctx: int = 4096, num_predict: int = 400,
-                   target_values: dict | None = None) -> LLMAnalysisResult:
+                   target_values: dict | None = None,
+                   action_candidates: dict | None = None) -> LLMAnalysisResult:
     """
     LLM 응답 본문 -> LLMAnalysisResult. 실패하면 invalid 결과를 돌려준다 (예외 없음).
     evidence_ids 가 None 이면(legacy 프롬프트: ID 없음) evidence 를 ID 로 검사하지 않는다.
     target_values({증거 ID: [그 항목에 나온 대상 값]})가 있으면 대상을 검증해 필요하면 NOTIFY 로 낮춘다.
+    2차 조치는 action_candidates 와 대조해 권장으로 기록하거나 거부한다 — 어느 쪽이든 NOTIFY 다.
     """
     reasons = []
     if truncation_reason(done_reason, prompt_eval_count, num_ctx, num_predict):
@@ -160,8 +190,7 @@ def parse_analysis(content: str | None, *, evidence_ids: list[str] | None,
         return LLMAnalysisResult.invalid(reasons + ["parse_error"])
     if not isinstance(raw, dict):
         return LLMAnalysisResult.invalid(reasons + ["parse_error"])
-    raw = {k: v for k, v in raw.items()
-           if k not in ("analysis_status", "invalid_reasons", "target_validation", "target_reason", "proposed_action")}
+    raw = {k: v for k, v in raw.items() if k not in PARSER_FIELDS}
 
     # 숫자가 아닌 confidence(문자열·bool·NaN)를 0.0 등으로 메우지 않는다
     conf = raw.get("confidence")
@@ -190,6 +219,9 @@ def parse_analysis(content: str | None, *, evidence_ids: list[str] | None,
         return LLMAnalysisResult.invalid(list(dict.fromkeys(reasons)))
 
     result = result.model_copy(update={"evidence": list(dict.fromkeys(result.evidence))})
+    if result.action_type in RECOMMEND_ACTIONS:
+        return validate_recommendation(result, target_values, action_candidates)
+    result = result.model_copy(update={"action_parameters": {}})
     if target_values is not None:
         return validate_targets(result, target_values)
     # legacy: 대상 근거를 검사할 수 없다. NONE·NOTIFY 는 시스템을 바꾸지 않으므로 대상을 비운다

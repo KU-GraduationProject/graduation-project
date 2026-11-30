@@ -36,3 +36,48 @@ TARGET_PATTERN = r"^(?:account:[A-Za-z0-9][A-Za-z0-9_-]{0,127}|[A-Za-z0-9][A-Za-
 INCIDENT_CLASSES = ("attack", "failure", "benign")
 
 THREAT_LEVELS = ("low", "medium", "high", "critical")
+
+# ─── 2차 조치: 권장 전용 (#109) ───────────────────────────────────────────────
+# 설계안 2차 action_type. LLM 이 고를 수 있지만 Remediation /action 으로 보내지 않는다 — 분리 환경에서
+# 대상 쪽 준비(앱 관리자 API·nginx 관리 include·MinIO 앱 계정·호스트 워커·비공개 대상 설정)가 없어
+# 실행할 수 없기 때문이다. 파서가 검증한 뒤 NOTIFY 로 보내고 권장 조치·파라미터를 기록한다
+# (평가의 이상 조치 채점용). #89 활성화가 끝나면 준비된 조치부터 실행 제안으로 다시 연결한다.
+# 정책 선행 단계(CAPTURE·BACKUP_DB)·정책 조사형(SET_LOG_LEVEL·PACKET_CAPTURE·SILENCE_ALERT)·
+# 사건 기록(RECORD_INCIDENT)·사람 요청과 복구 조치는 설계상 LLM 이 고르지 않는다.
+RECOMMEND_ACTIONS = ("BLOCK_EGRESS", "BLOCK_PATH", "RATE_LIMIT", "MAINTENANCE_MODE", "REVOKE_SESSION",
+                     "DISABLE_FEATURE", "DISABLE_DB_ROLE", "RESTRICT_BUCKET", "DISABLE_KEY",
+                     "RESTART_HOST_SVC", "CLEAN_DISK")
+LLM_ACTION_TYPES = ACTION_TYPES + RECOMMEND_ACTIONS
+
+# 관측 identity (service, runtime) 별로 의미 있는 2차 조치. 설계안 실행기 표의 대상 기준이다.
+# runtime 만 맞으면 되는 조치는 service 를 "*" 로 둔다.
+RECOMMEND_SCOPE = {
+    ("frontend", "container"): ("BLOCK_PATH", "RATE_LIMIT", "MAINTENANCE_MODE"),
+    ("backend", "container"): ("BLOCK_EGRESS", "REVOKE_SESSION", "DISABLE_FEATURE"),
+    ("minio", "container"): ("RESTRICT_BUCKET", "DISABLE_KEY"),
+    ("db", "container"): ("DISABLE_DB_ROLE",),
+    ("db", "host"): ("DISABLE_DB_ROLE", "RESTART_HOST_SVC"),
+    ("*", "host"): ("CLEAN_DISK",),
+}
+
+# 조치별 action_parameters 허용 키와 타입 (Remediation 실행기 validate_parameters 의 이름과 같다).
+# 키가 모두 있어야 하고 값은 프롬프트 후보 중 하나여야 한다. 1차 조치의 실행 세부값은 정책이 정하므로
+# LLM 이 보내지 않는다. BLOCK_EGRESS 의 flow_id 는 사건 fingerprint 라 실행 연결 때 Pipeline 이 채운다.
+# DISABLE_FEATURE·RESTRICT_BUCKET·DISABLE_KEY 는 현재 관측에서 값을 얻을 출처가 없어 후보가 생기지 않는다.
+ACTION_PARAMETERS = {
+    "BLOCK_EGRESS": {"destination_ip": str, "destination_port": int, "protocol": str},
+    "BLOCK_PATH": {"path": str},
+    "RATE_LIMIT": {"path": str, "burst": int},
+    "MAINTENANCE_MODE": {},
+    "REVOKE_SESSION": {"account_id": str},
+    "DISABLE_FEATURE": {"feature_id": str},
+    "DISABLE_DB_ROLE": {"role_id": str},
+    "RESTRICT_BUCKET": {"bucket": str},
+    "DISABLE_KEY": {"resource": str},
+    "RESTART_HOST_SVC": {},
+    "CLEAN_DISK": {},
+}
+# 정책이 정한 RATE_LIMIT burst 후보 (Remediation 범위 1~100). 관측 값이 아니라 근거 ID 가 필요 없다.
+RATE_LIMIT_BURSTS = (10, 20, 50)
+# nginx 실행기의 경로 형식 (edge_storage_host.ROUTE 와 같다)
+ROUTE_PATTERN = r"^/[A-Za-z0-9/_-]{0,200}$"
