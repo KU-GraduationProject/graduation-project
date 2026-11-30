@@ -11,12 +11,13 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from datetime import datetime
 import http.client
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 from pathlib import Path
 import re
 import socket
+import threading
 import time
 from urllib.parse import urlencode, urlsplit
 
@@ -365,33 +366,33 @@ class Collector:
         return '\n'.join(header + output) + '\n'
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', required=True)
-    parser.add_argument('--docker-socket', default='/var/run/docker.sock')
-    parser.add_argument('--cadvisor', default='http://cadvisor:8080/metrics')
-    parser.add_argument('--listen', default='127.0.0.1')
-    parser.add_argument('--port', type=int, default=9108)
-    args = parser.parse_args()
-    cfg = Config.load(args.config)
-    collector = Collector(cfg, Docker(args.docker_socket), lambda: fetch_cadvisor(args.cadvisor))
+# Per-connection socket timeout. A client that connects but never finishes its
+# request is dropped instead of holding the server.
+REQUEST_TIMEOUT = 5
+
+
+def build_server(address, collect):
     # Single collection worker with hard HTTP response deadline. A timed-out
     # worker is never duplicated; subsequent requests fail until it finishes.
     executor = ThreadPoolExecutor(max_workers=1)
+    lock = threading.Lock()
     pending = None
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT
+
         def do_GET(self):
             nonlocal pending
             if self.path != '/metrics':
                 self.send_error(404)
                 return
-            if pending is not None and not pending.done():
-                self.send_error(503, 'Collection still running')
-                return
-            pending = executor.submit(collector.collect)
+            with lock:
+                if pending is not None and not pending.done():
+                    self.send_error(503, 'Collection still running')
+                    return
+                pending = current = executor.submit(collect)
             try:
-                body = pending.result(timeout=3).encode()
+                body = current.result(timeout=3).encode()
             except FutureTimeout:
                 self.send_error(503, 'Collection deadline exceeded')
                 return
@@ -407,7 +408,20 @@ def main():
         def log_message(self, *_):
             pass
 
-    HTTPServer((args.listen, args.port), Handler).serve_forever()
+    return ThreadingHTTPServer(address, Handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', required=True)
+    parser.add_argument('--docker-socket', default='/var/run/docker.sock')
+    parser.add_argument('--cadvisor', default='http://cadvisor:8080/metrics')
+    parser.add_argument('--listen', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=9108)
+    args = parser.parse_args()
+    cfg = Config.load(args.config)
+    collector = Collector(cfg, Docker(args.docker_socket), lambda: fetch_cadvisor(args.cadvisor))
+    build_server((args.listen, args.port), collector.collect).serve_forever()
 
 
 if __name__ == '__main__':
