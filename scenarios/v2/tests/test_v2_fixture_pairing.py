@@ -30,6 +30,33 @@ class TestPairing(unittest.TestCase):
         self.assertEqual(fixtures.pair_context(runs, at(21.5)), (None, "ambiguous_run"))
         self.assertEqual(fixtures.pair_context(runs, at(41)), (None, "no_run"))   # 실패한 실행은 쓰지 않는다
 
+    def test_pair_prefers_run_containing_time_over_grace_overlap(self):
+        # 연속 실행: 앞 실행의 여유 구간(끝+300초)이 뒤 실행과 겹쳐도, 시각을 담은 실행이 하나면 그것
+        runs = [run("f3_a_bad_image_deploy", 0, 1), run("s1_b_recon_scan", 2, 3)]
+        self.assertEqual(fixtures.pair_context(runs, at(2.5))[0]["scenario_id"], "s1_b_recon_scan")
+        self.assertEqual(fixtures.pair_context(runs, at(1.5))[0]["scenario_id"], "f3_a_bad_image_deploy")  # 여유만
+        self.assertEqual(fixtures.pair_context(runs, at(3.5)), (None, "ambiguous_run"))   # 둘 다 여유 구간
+
+    def test_synthetic_alert_flag_carried_into_fixture(self):
+        ctx = {"received_at": at(3), "alert": {"labels": {"alertname": "V2Synthetic"}, "startsAt": at(2.5)},
+               "container": "leafy-backend", "rule": None, "metrics": {}, "logs": [], "log_query": None,
+               "network": None, "builder": "v2", "identity_status": "resolved", "synthetic_alert": True}
+        with tempfile.TemporaryDirectory() as d:
+            ctx_dir = os.path.join(d, "ctx")
+            os.makedirs(ctx_dir)
+            with open(os.path.join(ctx_dir, "a.json"), "w", encoding="utf-8") as fh:
+                json.dump(ctx, fh)
+            runs = os.path.join(d, "runs.jsonl")
+            fixtures.append_run_record("f2_e_app_pool_leak", "gradual-leak", 1, T0, T0 + timedelta(minutes=3), "ok", runs)
+            [row] = fixtures.build_fixtures_from_contexts(ctx_dir, runs, os.path.join(d, "out"))
+            self.assertTrue(os.path.basename(row["fixture"]).startswith("f2_e_app_pool_leak-gradual-leak-seed1-synthetic-"))
+            with open(row["fixture"], encoding="utf-8") as fh:
+                fx = json.load(fh)
+        self.assertTrue(fx["synthetic_alert"])
+        self.assertNotIn("synthetic_alert", fx["observations"])   # 실제 녹화 픽스처 형식은 그대로
+        plain = fixtures.build_fixture("f2_e_app_pool_leak", ctx["alert"], {}, captured_at=at(3))
+        self.assertNotIn("synthetic_alert", plain)
+
     def test_build_from_contexts_rejects_answer_keys(self):
         ok = {"received_at": at(1), "alert": {"labels": {"alertname": "MinioDown"}, "startsAt": at(0.5)},
               "container": "leafy-minio", "rule": None, "metrics": {}, "logs": [], "log_query": None,

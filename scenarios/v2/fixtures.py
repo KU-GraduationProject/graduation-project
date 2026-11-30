@@ -49,16 +49,17 @@ def find_answer_label_keys(obj) -> list[str]:
 
 def build_fixture(scenario_id: str, alert: dict, observations: dict,
                   variant_id: str | None = None, seed: int | None = None,
-                  captured_at: str | None = None) -> dict:
+                  captured_at: str | None = None, synthetic_alert: bool = False) -> dict:
     """
     경보 payload 와 관측 결과로 픽스처 dict 를 만든다. 정답 레이블이 섞여 있으면 거부한다.
     observations 예: {"loki": [...], "prometheus": [...]}.
+    synthetic_alert: 경보 payload 가 합성(eval/replay.py)이면 True — 실제 녹화와 구분해 집계한다.
     """
     payload = {"alert": alert, "observations": observations}
     leaked = find_answer_label_keys(payload)
     if leaked:
         raise ValueError(f"픽스처에 정답 레이블이 섞임(금지): {sorted(set(leaked))}")
-    return {
+    fixture = {
         "scenario_id": scenario_id,     # 정답은 여기 id 로만 연결(레지스트리에서 조회)
         "variant_id": variant_id,
         "seed": seed,
@@ -66,6 +67,9 @@ def build_fixture(scenario_id: str, alert: dict, observations: dict,
         "alert": alert,
         "observations": observations,
     }
+    if synthetic_alert:
+        fixture["synthetic_alert"] = True
+    return fixture
 
 
 def fixture_filename(fixture: dict) -> str:
@@ -76,6 +80,8 @@ def fixture_filename(fixture: dict) -> str:
         parts.append(str(fixture["variant_id"]))
     if fixture.get("seed") is not None:
         parts.append(f"seed{fixture['seed']}")
+    if fixture.get("synthetic_alert"):
+        parts.append("synthetic")
     parts.append(stamp)
     return "-".join(parts) + ".json"
 
@@ -138,10 +144,15 @@ def append_run_record(scenario_id, variant_id, seed, started_at: datetime, ended
 
 
 def pair_context(runs: list[dict], received_at: str, grace_seconds: float = 300):
-    """수신 시각이 [시작, 끝 + 여유] 안인 실행 기록 하나. 없거나 여럿이면 (None, 사유)."""
+    """수신 시각을 담는 실행 기록 하나. 실행 구간 [시작, 끝] 안에 드는 기록이 정확히 하나면 그것,
+    아니면 여유를 더한 [시작, 끝 + 여유] 로 다시 본다. 없거나 여럿이면 (None, 사유).
+    (연속 실행은 여유 구간이 겹치므로, 구간 안에 든 기록을 먼저 본다.)"""
     t = _ts(received_at)
-    hits = [r for r in runs if r.get("status") == "ok"
-            and _ts(r["started_at"]) <= t <= _ts(r["ended_at"]) + grace_seconds]
+    ok = [r for r in runs if r.get("status") == "ok"]
+    inside = [r for r in ok if _ts(r["started_at"]) <= t <= _ts(r["ended_at"])]
+    if len(inside) == 1:
+        return inside[0], None
+    hits = inside or [r for r in ok if _ts(r["started_at"]) <= t <= _ts(r["ended_at"]) + grace_seconds]
     if len(hits) == 1:
         return hits[0], None
     return None, "no_run" if not hits else "ambiguous_run"
@@ -168,7 +179,8 @@ def build_fixtures_from_contexts(context_dir: str, run_log: str = DEFAULT_RUN_LO
             alert, obs = observations_from_context(ctx)
             try:
                 row["fixture"] = save_fixture(build_fixture(run["scenario_id"], alert, obs, run.get("variant_id"),
-                                                            run.get("seed"), ctx["received_at"]), out_dir)
+                                                            run.get("seed"), ctx["received_at"],
+                                                            synthetic_alert=bool(ctx.get("synthetic_alert"))), out_dir)
                 row["scenario_id"] = run["scenario_id"]
             except ValueError as e:   # 정답 레이블 키가 섞인 컨텍스트는 저장하지 않는다
                 row["reason"] = f"rejected: {e}"

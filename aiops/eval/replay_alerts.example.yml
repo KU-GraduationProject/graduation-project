@@ -1,0 +1,45 @@
+# 재생 픽스처용 합성 경보 정의 (eval/replay.py). 룰이 없어 경보가 나지 않은 시나리오만 적는다.
+# 라벨은 분리 구성 룰팩(monitoring/*/rules-split, 룰팩 v2-split)의 관례를 따른다:
+#   site/source/service/runtime/target + severity, annotation.container = RCA 대상 컨테이너.
+# 룰이 생기면 해당 항목을 지우고 실제 녹화로 교체한다. 정답 라벨(threat_level·expected_action 등)은 적지 않는다.
+defaults:
+  fire_before_end_seconds: 30      # startsAt = 실행 종료 30초 전, 수신 시각 = 실행 종료
+  labels:
+    site: gc-pc
+    source: gc-pc-docker
+    rulepack: scenario-v2-synthetic
+  annotations:
+    summary: synthetic alert for replay fixture (no rule existed at run time)
+
+scenarios:
+  s1_d_file_scrape:
+    alertname: V2FileScrape
+    window_seconds: 300
+    labels: {service: frontend, runtime: container, target: leafy-frontend, severity: warning, category: security}
+    annotations: {container: leafy-frontend, description: "Bulk /files/ downloads from one origin; compare normal gallery browsing."}
+  s3_a_lateral_connect:
+    alertname: V2LateralConnection
+    window_seconds: 120
+    labels: {service: frontend, runtime: container, target: leafy-frontend, severity: warning, category: security}
+    annotations: {container: leafy-frontend, description: "Frontend opened connections to internal services it never talks to."}
+  s3_b_container_access:
+    alertname: V2UnexpectedContainerExec
+    window_seconds: 120
+    labels: {service: backend, runtime: container, target: leafy-backend, severity: warning, category: security}
+    annotations: {container: leafy-backend, description: "Interactive exec / unknown container attached to the app network."}
+  f1_d_disk_full:
+    alertname: V2DiskSpaceExhausted
+    window_seconds: 300
+    labels: {service: backend, runtime: container, target: leafy-backend, severity: critical, category: failure}
+    annotations: {container: leafy-backend, description: "Temporary storage volume nearly full; uploads failing."}
+  f2_b_db_outage:
+    alertname: V2DatabaseUnavailable
+    window_seconds: 120
+    # 호스트 PG 는 source 가 다르다 (룰팩 V2DBReadSurge 와 같은 라벨)
+    labels: {source: gc-pc-host-pg, service: db, runtime: host, target: leafy-host-pg, severity: critical, category: failure}
+    annotations: {container: leafy-host-pg, description: "Backend cannot reach host PostgreSQL; connection errors."}
+  f2_e_app_pool_leak:
+    alertname: V2ConnectionPoolExhausted
+    window_seconds: 300
+    labels: {service: backend, runtime: container, target: leafy-backend, severity: warning, category: failure}
+    annotations: {container: leafy-backend, description: "Application connection pool leaking; acquire timeouts."}
