@@ -11,14 +11,16 @@ targets:
       container_id: REPLACE_FULL_CONTAINER_ID
       image_id: REPLACE_SHA256_IMAGE_ID
       shared_include_verified: false
+      # Leafy frontend 이미지(#110)와 compose 가 라벨·include·zone 을 준비한다. gc-pc compose 의 project 이름은 leafy.
       labels: {io.leafy.remediation: workload, com.docker.compose.project: REPLACE_PROJECT, com.docker.compose.service: frontend}
+      # frontend 의 ./remediation-edge bind mount 를 docker inspect 로 확인한 Source 값 그대로.
       mount_source: /absolute/host/path/to/managed-edge
       managed_root: /app/edge
       managed_include: /app/edge/managed.conf
       container_include: /etc/nginx/remediation/managed.conf
       container_config: /etc/nginx/nginx.conf
       container_binary: /usr/sbin/nginx
-      rate_limit_upstream: REPLACE_BACKEND_SERVICE:8080
+      rate_limit_upstream: backend:8080
   leafy-minio:
     identity: {site: REPLACE_SITE, source: REPLACE_SOURCE, service: minio, runtime: container, target: leafy-minio}
     actions: [RESTRICT_BUCKET, RESTORE_BUCKET, DISABLE_KEY, ENABLE_KEY]
@@ -29,11 +31,12 @@ targets:
       config_dir: /app/private/mc
       alias: verified-minio
       bucket_allowlist: [REPLACE_BUCKET_NAME]
-      root_key_env: MINIO_ROOT_ACCESS_KEY
+      # Leafy compose(#110)의 .env 이름과 같다. 값은 실행기 환경에만 주고 여기에 적지 않는다.
+      root_key_env: MINIO_ROOT_USER
       service_accounts:
         uploader:
-          key_id_env: MINIO_UPLOAD_ACCESS_KEY
-          owner_env: MINIO_UPLOAD_PARENT_USER
+          key_id_env: STORAGE_ACCESS_KEY
+          owner_env: MINIO_APP_USER
   host-postgresql:
     identity: {site: REPLACE_SITE, source: REPLACE_HOST_SOURCE, service: db, runtime: host, target: host-postgresql}
     actions: [RESTART_HOST_SVC]

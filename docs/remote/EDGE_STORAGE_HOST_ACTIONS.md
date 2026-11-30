@@ -44,6 +44,7 @@ fixed argv로 `nginx -t`, `nginx -T`, `nginx -s reload`를 호출한다. host ng
 이름의 다른 컨테이너를 조작하지 않는다. privileged/host PID·network/Docker socket mount를 거부한다.
 
 운영자가 다음 구조를 **새 이미지·명시적 bind mount**로 사전에 설치해야 한다.
+Leafy frontend는 #110에서 이 구조를 갖췄다([Leafy 선행 조건](LEAFY_REMEDIATION_PREREQS.md)).
 
 ```nginx
 http {
@@ -76,6 +77,7 @@ origin만 허용하며 private config 파일 hash를 계획에 포함해 다른 
 같은 승인으로 사용하지 않는다. mc stdout/stderr 원문이나 private config의 값은 감사로 보존하지 않는다.
 
 서비스 계정은 **실제 non-root 부모 사용자 아래 발급된 별도 서비스 계정**이어야 한다.
+Leafy compose는 #110의 `minio-init`으로 이 계정을 만든다([Leafy 선행 조건](LEAFY_REMEDIATION_PREREQS.md)).
 `key_id_env`, `owner_env`, `root_key_env`는 변수 이름뿐이며 값은 예제·계획·결과에 넣지 않는다.
 mc 명령에 전달되는 서비스 계정 식별자도 출력하지 않는다. 원래 status와 식별자 hash만
 보존한다. 앱이 root 계정을 직접 사용하는 기존 배포에서는 이 기능을 켤 수 없다.

@@ -137,7 +137,10 @@ Copy-Item .env.example .env  # 최초 설정 때만 실행
 | 변수 | 용도 및 적용 구성 |
 |---|---|
 | `JWT_SECRET_KEY_DEV` | 통합 필수. backend dev 인증용 Base64 인코딩 256bit 이상 키 |
-| `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY` | 통합 필수. backend/MinIO 공통 자격 증명, secret 8자 이상 |
+| `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | 통합 필수. MinIO root 계정, `minio-init`만 사용. 기존 `.env`는 예전 `STORAGE_*` 값을 여기로 옮김 |
+| `MINIO_APP_USER_PASSWORD` (`MINIO_APP_USER` 기본 `leafy-app`) | 통합 필수. 앱 전용 non-root MinIO 사용자 |
+| `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY` | 통합 필수. backend가 쓰는 앱 전용 서비스 계정(root와 다른 값, 키 3~20자·secret 8~40자) |
+| `LEAFY_REMEDIATION_API_KEY` | 선택. Leafy 관리 API(`/api/admin/remediation`) 서비스 키. `REMEDIATION_API_KEY`와 다른 값. 비우면 관리 API 꺼짐 |
 | `DB_PASSWORD` | 통합 DB·backend·exporter 공통 비밀번호 |
 | `FRONTEND_TAG`, `BACKEND_TAG`, `LEAFY_BIND_IP` | 통합 이미지 태그(기본 `latest`), frontend 바인딩 IP(기본 `127.0.0.1`) |
 | `GRAFANA_PASSWORD`, `SLACK_WEBHOOK_URL` | Grafana 관리자 비밀번호(기본 `admin`), 선택적 Slack 알림 |

@@ -4,7 +4,7 @@ Source requirements: [Remediation proposal](https://app.notion.com/p/415e7f8a345
 
 `AppApiExecutor` performs real HTTPS requests for `LOCK_ACCOUNT`, `REVOKE_SESSION`, `DISABLE_FEATURE`, and separately approved parent-linked `UNLOCK_ACCOUNT`/`ENABLE_FEATURE`. Its unit tests use `httpx.MockTransport` to verify the actual method, URL, headers, JSON body and server state readback. No live application API was called.
 
-The user supplied the actual backend source [Project-Leafy/api-server](https://github.com/Project-Leafy/api-server). Its baseline `6dab427f25f2a0192d085da9347ebcaf73dc067b` has no remediation admin endpoints; the companion `remediation-admin-api` patch adds the real secured routes and JWT/feature enforcement. The [Leafy contract example](../../deploy/aiops-pc/remediation-app-api.leafy.example.yml) maps to those new routes and DTOs. It requires deploying the companion code and reviewed schema migration; it does not claim the current deployed image already provides them. The main config remains deny-all. `api-docs.json` in this repository is a Kakao HTML login page and is not used as an API specification.
+The deployed Leafy images are built from [Project-Leafy/api-server](https://github.com/Project-Leafy/api-server) and [Project-Leafy/frontend](https://github.com/Project-Leafy/frontend) `develop` (`gicks/ai-ops-leafy-backend:latest` = `develop-23cc615`), which have no remediation endpoints. The earlier companion `remediation-admin-api` patch referenced by older reports was never published and is not available. #110 reimplements the routes on api-server branch `feat/110-remediation-admin-api`; see [Leafy prerequisites](LEAFY_REMEDIATION_PREREQS.md). The [Leafy contract example](../../deploy/aiops-pc/remediation-app-api.leafy.example.yml) maps to those routes. It requires a backend image built from that change; the current deployed image does not provide them. The main config remains deny-all. `api-docs.json` in this repository is a Kakao HTML login page and is not used as an API specification.
 
 ## Operator configuration
 
@@ -79,21 +79,21 @@ After a mutation request, a timeout, redirect, non-success response, malformed r
 
 ## Companion Leafy contract
 
-All routes are under `/api/admin/remediation`, require a current ADMIN access JWT, and return raw JSON DTOs matching the example's readback paths.
+All routes are under `/api/admin/remediation` and return raw JSON DTOs matching the example's readback paths. They accept only the service key in `X-API-Key` (backend `REMEDIATION_API_KEY`; empty disables the API with 404). User JWTs, including ADMIN, are rejected, and the public frontend nginx returns 404 for the prefix. Response shapes are pinned by `aiops/remediation/tests/fixtures/leafy_app_api/`, which the backend tests also check.
 
 | Operation | Method/path | Request resource field | Verified state |
 |---|---|---|---|
 | Account preflight | GET `/accounts/{id}` | Numeric existing User ID in path | target/resource.id/resource.role/version |
 | LOCK_ACCOUNT | POST `/accounts/{id}/lock` | account_id, duration_seconds, target | locked=true and bounded lock_expires_at |
 | REVOKE_SESSION | POST `/accounts/{id}/revoke-sessions` | account_id, target | sessions_revoked=true; old JWT authorization epoch rejected |
-| Feature preflight | GET `/features/{id}` | Fixed feature ID in path | target/resource.id/version |
+| Feature preflight | GET `/features/{id}` | Fixed feature ID in path (`upload`, `diagnosis`, `plant-identification`, `recommendations`) | target/resource.id/version |
 | DISABLE_FEATURE | POST `/features/{id}/disable` | feature_id, target | enabled=false and actual controller handler blocked |
 
-Mutation requests additionally require `If-Match` and `Idempotency-Key`. State, version and durable operation receipt commit together in the companion backend. `last_operation.action` and `last_operation.idempotency_key` bind post-readback to the submitted action. ADMIN accounts are excluded from target operations. New token issuance after revocation resets the session status and uses the new epoch, allowing later incidents to revoke newly issued sessions again.
+Mutation requests additionally require `If-Match` (428 when missing, 412 when stale) and `Idempotency-Key`. A repeated key for the same action returns the current state without a change; the same key for another action is 409. State, version and the last operation commit together in one row (`remediation_account_state`/`remediation_feature_state`, created by Hibernate `ddl-auto: update`). `last_operation.action` and `last_operation.idempotency_key` bind post-readback to the submitted action. ADMIN accounts are excluded from target operations. New token issuance after revocation resets the session status and uses the new epoch, allowing later incidents to revoke newly issued sessions again.
 
-The backend also supplies explicit ADMIN `/accounts/{id}/unlock` and `/features/{id}/enable` recovery routes. The Controller does not automatically invoke them. Feature IDs match actual Leafy handlers: diagnosis, plant-identification and recommendations. Lock expiry is enforced by server-side authentication checks; it does not depend on the Controller staying online.
+The backend also supplies explicit `/accounts/{id}/unlock` and `/features/{id}/enable` recovery routes. The Controller does not automatically invoke them. Feature IDs match actual Leafy POST handlers (upload, diagnosis, plant identification, recommendations); a disabled feature returns 503 before the handler. Session revocation bumps a per-account epoch carried in the JWT `sep` claim; locks and epochs are checked from an in-memory cache loaded from the database at startup, so requests do not add a database query. This assumes a single backend instance. Lock expiry is enforced by server-side authentication checks; it does not depend on the Controller staying online.
 
-Source-backed route/DTO checks use the Python adapter tests and the companion Java security/service/persistence tests. Live JWT issuance, schema migration, application rollout and production mutations are separate acceptance steps and have not been performed here.
+Source-backed route/DTO checks use `test_leafy_admin_contract.py` and the api-server `com.leafy.remediation` tests (real Spring Security filter chain, H2/JPA, real upload handler). Image rollout on gc-pc and live mutations are separate acceptance steps and have not been performed here.
 
 
 Application restoration is initiated through the Controller `/recovery/request` API and a new

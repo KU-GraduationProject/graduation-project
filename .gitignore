@@ -261,3 +261,6 @@ aiops/pipeline/results/context/
 
 ## 데이터 플랫폼 로컬 lake (LocalFsStore 기본 경로) ##
 .lake/
+
+# Remediation nginx 관리 include (실행 중 실행기가 고친다, #110)
+leafy/frontend/remediation-edge/

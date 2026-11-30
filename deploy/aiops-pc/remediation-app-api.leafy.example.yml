@@ -1,6 +1,9 @@
-# REFERENCE ONLY: requires the companion Leafy backend patch, schema migration and ADMIN JWT.
-# Upstream baseline has no remediation endpoints. Verify deployed contract before operator opt-in.
-# Replace example origin/identity/account allowlist and mount private JWT; do not commit a real token.
+# 예제다. 저장소 밖에 복사해 쓰고, 실제 값으로 바꾼 뒤 REMEDIATION_APP_API_CONFIG_PATH 로 지정한다.
+# 대상 앱: Project-Leafy/api-server 의 /api/admin/remediation/** (#110). 이 기능이 들어간 백엔드 이미지와
+#   gc-pc deploy/docker-compose.yml 의 REMEDIATION_API_KEY 설정이 있어야 한다(지금 배포 이미지에는 없다).
+# 인증: 서비스 키를 X-API-Key 로 보낸다. 키 파일은 비공개로 마운트하고 커밋하지 않는다.
+# base_url: gc-pc 에서 `tailscale serve --bg --https=8443 http://127.0.0.1:18080` 로 내보낸 주소.
+# 응답 모양은 aiops/remediation/tests/fixtures/leafy_app_api/ 표본과 같다(test_leafy_admin_contract.py).
 version: 1
 targets:
   leafy-backend:
@@ -11,21 +14,25 @@ targets:
       runtime: container
       target: leafy-backend
     api_contract_verified: true
-    contract_source: https://github.com/Project-Leafy/api-server + remediation-admin-api
-      patch; not upstream main
-    base_url: https://leafy-backend.example.ts.net
-    token_file: /run/secrets/leafy_admin_access_jwt
-    token_header: Authorization
-    token_scheme: Bearer
+    contract_source: Project-Leafy/api-server feat/110-remediation-admin-api (/api/admin/remediation)
+    base_url: https://REPLACE-GC-PC.REPLACE-TAILNET.ts.net:8443
+    token_file: /run/secrets/leafy_remediation_api_key
+    token_header: X-API-Key
+    token_scheme: raw
     timeout_seconds: 10
+    # 조치할 수 있는 Leafy users.user_id. 운영자가 실제 대상만 넣는다(예시 값).
     account_allowlist:
     - '123'
+    # 백엔드 RemediationFeature 에 있는 기능만 동작한다.
     feature_allowlist:
+    - upload
     - diagnosis
     - plant-identification
     - recommendations
+    # GUEST = 가입 직후 온보딩 전 계정. ADMIN 은 실행기·백엔드 양쪽에서 거부된다.
     allowed_account_roles:
     - USER
+    - GUEST
     actions:
       LOCK_ACCOUNT:
         method: POST
