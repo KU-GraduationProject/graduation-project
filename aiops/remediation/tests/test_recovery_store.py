@@ -241,7 +241,7 @@ class TtlRecoveryTest(unittest.TestCase):
         _, results, state = processed[0]
         self.assertEqual(state, store_mod.RECOVERED)
         self.assertTrue(all(r.ok for r in results))
-        self.assertEqual(self.ex.snapshot(TARGET)["resources"]["cpu_quota"], 0)
+        self.assertEqual(self.ex.snapshot(TARGET)["resources"]["cpu_quota"], -1)  # 제한 없음 복원: Docker 는 -1 로 풀고 inspect 에 -1 로 보인다 (#103)
 
     def test_isolate_does_not_auto_reconnect_on_ttl(self):
         record = self._executed("ISOLATE", recovery_mod.REQUIRE_APPROVAL)
