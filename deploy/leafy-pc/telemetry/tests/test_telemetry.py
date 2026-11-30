@@ -475,5 +475,64 @@ class NativePromQLTests(unittest.TestCase):
         self.evaluate('HighMemoryUsage', ['', '', ''], [])
 
 
+class VolumeTests(unittest.TestCase):
+    """F1-d scratch tmpfs free space: statvfs of a read-only mount, never fabricated."""
+    CFG = Config('gc-fixture', 'gc-docker-fixture', 'deploy-fixture', {'backend': 'leafy-backend'},
+                 {'leafy-scratch': {'service': 'backend', 'path': '/volumes/leafy-scratch'}})
+
+    def collect(self, stats):
+        return parse_metrics(Collector(self.CFG, FakeDocker(), raw, clock=lambda: 100,
+                                       stats=stats).collect(), upstream=False)
+
+    def test_free_and_size_carry_target_identity(self):
+        samples = self.collect(lambda path: (64 * 2**20, 3 * 2**20))
+        by = {s.metric: s for s in samples if s.metric.startswith('leafy_volume_')}
+        self.assertEqual(by['leafy_volume_size_bytes'].value, 64 * 2**20)
+        self.assertEqual(by['leafy_volume_free_bytes'].value, 3 * 2**20)
+        self.assertEqual(by['leafy_volume_scrape_success'].value, 1)
+        for s in by.values():
+            self.assertEqual({k: s.labels[k] for k in ('site', 'source', 'runtime', 'service', 'target', 'name', 'volume')},
+                             {'site': 'gc-fixture', 'source': 'gc-docker-fixture', 'runtime': 'container',
+                              'service': 'backend', 'target': 'leafy-backend', 'name': 'leafy-backend',
+                              'volume': 'leafy-scratch'})
+
+    def test_failure_reports_only_unsuccessful_scrape(self):
+        def broken(path):
+            raise OSError('secret path detail')
+        samples = self.collect(broken)
+        self.assertFalse([s for s in samples if s.metric in ('leafy_volume_size_bytes', 'leafy_volume_free_bytes')])
+        self.assertEqual([s.value for s in samples if s.metric == 'leafy_volume_scrape_success'], [0])
+
+    def test_not_a_mount_point_is_rejected(self):
+        from exporter import volume_stats
+        st = os.statvfs_result((4096, 4096, 100, 50, 25, 0, 0, 0, 0, 255))
+        with self.assertRaises(ContractError):
+            volume_stats('/volumes/x', statvfs=lambda p: st, ismount=lambda p: False)
+        self.assertEqual(volume_stats('/volumes/x', statvfs=lambda p: st, ismount=lambda p: True),
+                         (100 * 4096, 25 * 4096))
+
+    def test_no_volumes_configured_emits_nothing(self):
+        body = Collector(CFG, FakeDocker(), raw, clock=lambda: 100).collect()
+        self.assertNotIn('leafy_volume_free_bytes{', body)
+
+    def test_config_volumes_optional_and_validated(self):
+        base = {'site': 'gc-fixture', 'source': 'gc-docker-fixture', 'project': 'deploy-fixture',
+                'targets': {'backend': 'leafy-backend'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.json'
+            path.write_text(json.dumps(base))
+            self.assertEqual(Config.load(path).volumes, {})
+            good = {'leafy-scratch': {'service': 'backend', 'path': '/volumes/leafy-scratch'}}
+            path.write_text(json.dumps({**base, 'volumes': good}))
+            self.assertEqual(Config.load(path).volumes, good)
+            for bad in ({'v': {'service': 'minio', 'path': '/volumes/v'}},
+                        {'v': {'service': 'backend', 'path': '/var/lib/docker'}},
+                        {'v': {'service': 'backend', 'path': '/volumes/../etc'}},
+                        {'v': {'service': 'backend'}}, ['v']):
+                path.write_text(json.dumps({**base, 'volumes': bad}))
+                with self.assertRaises(ContractError):
+                    Config.load(path)
+
+
 if __name__ == '__main__':
     unittest.main()

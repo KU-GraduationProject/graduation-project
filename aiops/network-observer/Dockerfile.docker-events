@@ -1,0 +1,15 @@
+# Docker 이벤트 수집기 (S3-b) — Docker Engine 이벤트 -> Docker Event v1.0 JSONL
+# Docker API 는 GET /events, GET /containers/{id}/json 만 부른다 (docker-events/docker_event_collector.py)
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY docker-events/ /app/docker-events/
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/docker-events
+
+CMD ["python", "/app/docker-events/docker_event_collector.py"]

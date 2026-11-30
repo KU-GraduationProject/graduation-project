@@ -1,0 +1,72 @@
+# 측정 PC: S3 관측 추가분 — leafy-net 브리지 전체 캡처 + Docker 이벤트 수집기
+#
+# 기존 docker-compose.yml(backend netns Zeek + enricher + shipper) 위에 덧붙인다. 기존 서비스는 그대로다.
+#   docker compose -f docker-compose.yml -f docker-compose.bridge.yml up -d --build
+# 절차·정상 확인 방법: BRIDGE_AND_DOCKER_EVENTS.md
+#
+# 왜 network_mode: host 인가
+#   Docker Desktop 은 컨테이너를 VM(LinuxKit/WSL2) 안에서 돌리고, leafy-net 은 그 VM 의 br-<network id>
+#   브리지다. host 네트워크 컨테이너는 그 VM 의 netns 에 붙으므로 br-* 를 직접 캡처할 수 있다
+#   (Windows 호스트의 netns 가 아니다). 2026-11-29 맥 Docker Desktop 29.0.1 에서 확인, Windows 는 첫 배포 때 확인.
+name: leafy-observer
+
+volumes:
+  zeek_bridge_logs:     # 브리지 Zeek conn.log (기존 zeek_logs 와 분리)
+  docker_events:        # Docker Event JSONL (collector -> shipper)
+
+services:
+
+  network-observer-zeek-bridge:
+    image: zeek/zeek:latest
+    container_name: network-observer-zeek-bridge
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      # leafy-net 대역(루트 docker-compose.yml networks.leafy-net 과 짝). start-zeek.sh 가 이 /24 경로를 가진
+      # 인터페이스(br-<id>)를 찾아 캡처하고, 브리지가 다시 만들어지면 따라간다.
+      OBSERVE_SUBNET: ${LEAFY_NET_SUBNET:-10.210.0.0}
+    volumes:
+      - ../../../aiops/network-observer/zeek:/opt/observer:ro
+      - zeek_bridge_logs:/zeek-logs
+    command: ["sh", "/opt/observer/start-zeek.sh"]
+    restart: unless-stopped
+
+  network-observer-enricher-bridge:
+    build: ../../../aiops/network-observer
+    container_name: network-observer-enricher-bridge
+    environment:
+      OBSERVER_CONFIG: /app/config/observer-bridge.yml
+      ZEEK_CONN_LOG: /zeek-logs/conn.log
+      ZEEK_CAPTURE_IFACE_FILE: /zeek-logs/capture-interface
+      LOG_LEVEL: INFO
+    volumes:
+      - ./config:/app/config:ro
+      - zeek_bridge_logs:/zeek-logs:ro
+      - network_events:/var/log/network-observer
+      # identity enrichment + network connect/disconnect 이벤트 (GET 만 부른다)
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - network-observer-zeek-bridge
+    restart: unless-stopped
+
+  docker-event-collector:
+    build:
+      context: ../../../aiops/network-observer
+      dockerfile: Dockerfile.docker-events
+    container_name: docker-event-collector
+    environment:
+      LEAFY_SITE: ${LEAFY_SITE:?LEAFY_SITE 를 .env 에 설정 (앱 로그 site 라벨과 같은 값, 예 gc-pc)}
+      DOCKER_EVENTS_NETWORKS: graduation-project_leafy-net=leafy-net,graduation-project_mgmt-net=mgmt-net
+      DOCKER_EVENTS_OUT: /var/log/docker-events/docker-events.jsonl
+      LOG_LEVEL: INFO
+    volumes:
+      - docker_events:/var/log/docker-events
+      # GET /events, GET /containers/{id}/json 만 부른다. :ro 는 소켓 파일 보호일 뿐 API 제한이 아니다.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+
+  network-events-shipper:
+    volumes:
+      - docker_events:/var/log/docker-events:ro

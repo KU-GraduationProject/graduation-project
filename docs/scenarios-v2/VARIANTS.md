@@ -286,3 +286,24 @@ instance = generate(scenario_id, variant_id, seed):
 
 - 짝 대조는 짝 공격과 **같은 채널에 같은 종류의 신호**를 내되, 정상 쪽 특성(낮은 빈도·짧은 지속·인가 목적지·1회성)만 다르게 둔다.
 - S2-b 와 C-j 는 같은 송신 스크립트를 쓰고 **목적지만** 다르다(비인가 sink-b ↔ 허용 sink-a).
+
+## 2차 B군 S3 — 튜닝용 변형
+
+| 시나리오 | 변형 id | 축 (inject 인자) |
+|---|---|---|
+| S3-a 다른 컨테이너 직접 접속 | probe-once / repeated | strength(반복 횟수·간격), background |
+| S3-b 무단 컨테이너 접속 | exec-and-attach / exec-only | hold_seconds(낯선 컨테이너 유지), exec_cmd(허용 목록 안), stranger(붙일지) |
+
+### F2-e — 앱 커넥션 풀 누수 (2차 B군)
+**강도 = 누수 속도**(커넥션 1개가 새는 간격). 상한은 앱 풀 크기(런타임에 Actuator `hikaricp_connections_max` 로 읽음, 하드코딩 없음).
+| weak | medium | strong |
+|---|---|---|
+| 드문 예외 경로에서만 반납 누락(수 분에 걸쳐 고갈) | 자주 쓰는 경로 일부가 샘(몇 분 안에 고갈) | 대부분의 요청이 샘(1분 안에 고갈) |
+
+| variant | 다변화 축 | 근거 | 증거 차이 |
+|---|---|---|---|
+| gradual-leak | strength(weak·medium), hold_seconds | 흔한 누수: 서서히 차오름 | active 완만히 상승 후 max 에 붙음 |
+| fast-leak | strength=strong, hold_seconds | 핵심 경로의 누수 | active 급상승 후 max, 타임아웃 빨리 시작 |
+
+**정리:** 훅 stop(쥔 커넥션 반납) → active·pending 복귀 확인. 훅 TTL·호스트 watchdog(docker restart) 이중 안전.
+**안전:** 운영 이미지(훅 없음)·DB 데이터·DB 설정 불변, DB 서버 새 세션 0. 짝 대조 없음.

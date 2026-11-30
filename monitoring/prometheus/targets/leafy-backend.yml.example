@@ -1,5 +1,11 @@
-# 복사해서 leafy-backend.yml 로 저장하고 <LEAFY_TAILSCALE_IP>를 바꾼다. leafy-backend.yml 은 커밋하지 않는다.
-# site 라벨: AIOps PC 자체 지표와 구분하기 위한 값
+# 복사해서 leafy-backend.yml 로 저장하고 값을 바꾼다. leafy-backend.yml 은 커밋하지 않는다.
+# 분리 구성에서는 tools/split_setup/split_setup.py aiops 가 같은 내용으로 만들어 준다.
+# Leafy 장비 backend Actuator (deploy/leafy-pc/compose.backend-metrics.yml 로 Tailscale IP:9090 publish).
+# 라벨은 관측 바인딩 identity 와 같은 값: site = LEAFY_SITE, target = backend 컨테이너 이름.
+#   Spring 지표에는 이 라벨들이 없어 충돌하지 않는다. source 는 넣지 않는다(바인딩 identity 가 채운다).
 - targets: ["<LEAFY_TAILSCALE_IP>:9090"]
   labels:
-    site: leafy-pc
+    site: gc-mac
+    service: backend
+    runtime: container
+    target: leafy-backend

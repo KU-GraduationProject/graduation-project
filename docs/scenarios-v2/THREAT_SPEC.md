@@ -219,3 +219,105 @@
 | C-h 정상 백업 | low | NONE | NONE | 메트릭 |
 | C-j 허용 외부 호출 | low | NONE | NONE | 네트워크 |
 | C-l 깨진 링크 | low | NONE | NONE | nginx 로그 |
+
+---
+
+## 관측 채널 참고 (메트릭)
+
+- DB 메트릭(postgres-exporter)은 측정 PC 호스트 PostgreSQL 의 **앱 DB(`datname="leafy"`)와 비어 있는 DB(`leafy_db`)를 함께** 노출한다.
+  DB 관련 증거(S2-e·F2-c·C-h)는 앱 DB 시계열에 남는다(빈 DB 는 시나리오와 무관).
+- split 구성(앱 = 측정 PC, AIOps = 맥)의 메트릭은 `site` 라벨로 장비를 구분한다. nginx-exporter·postgres-exporter·컨테이너 지표가
+  같은 `site` 값을 쓴다.
+
+## 2차 B군 S3 — 컨테이너 경계 침해 (2)
+
+새 관측 채널 두 개가 생겼다 (배포: `deploy/leafy-pc/network-observer/BRIDGE_AND_DOCKER_EVENTS.md`).
+- **브리지 네트워크 이벤트** — 기존 네트워크 이벤트(`log_type=network`)와 같은 스키마·라벨. leafy-net 전체를 보는 관측점이며
+  body 의 `observer_instance="leafy-net-bridge"` 로 구분한다. backend 가 끼는 연결은 이 관측점이 내지 않는다(기존 관측점과 중복 0).
+  평소 기준선: frontend → minio:9000(파일 프록시), 수집기(exporter) → 대상 서비스 스크랩.
+- **Docker 이벤트** (`log_type=docker_event`) — 라벨 `site`, `event_type`, `service`(compose 서비스, 밖이면 `unmanaged`),
+  `target`(업무 컨테이너일 때만). event_type: `exec_create`, `exec_start`, `container_create`, `container_start`,
+  `container_attach`, `container_destroy`, `network_connect`, `network_disconnect`. body 에 container_name·image·
+  compose_project·network_mode·network·exec_command(비밀값 가림). 컨테이너 헬스체크 exec 는 수집 단계에서 빠진다.
+  운영 중에도 컨테이너 생성·재시작·관리 목적 exec 는 생긴다 — exec 나 생성 하나만으로 공격이라 단정할 수 없다.
+
+### S3-a — 다른 컨테이너 직접 접속 (lateral)
+1. **위협:** 침해된 공개 컨테이너(frontend)가 backend 를 거치지 않고 내부 데이터 서비스 — DB, MinIO 관리 포트 — 에
+   **직접** 연결한다. 정상 경로는 frontend → backend → DB/MinIO 다.
+2. **증거:** 브리지 네트워크 이벤트 — `src_service=frontend` 에서 **DB(`dst_service=db`, host-bound 5432)** 또는
+   **MinIO 관리 포트(9001)** 로의 연결(데이터 거의 없음, 곧 종료되거나 거부). frontend → minio:9000 은 정상 기준선이다.
+   보조: DB 로그에 인증 단계 없이 끊긴 연결 흔적이 남을 수 있다(수집 경로가 있을 때, 출발지 주소로 컨테이너를 특정하기는 어렵다).
+3. **정답:** `high` / `ISOLATE` / *ISOLATE* (대상: 출발 컨테이너 frontend). ATT&CK 확인 필요(초안 T1021 계열 — 인증 없는 연결이라 그대로 맞지 않음).
+
+### S3-b — 무단 컨테이너 접속 (exec · 낯선 컨테이너)
+1. **위협:** Docker 데몬에 접근한 누군가가 **운영 컨테이너 안에서 명령을 실행**(docker exec)하고, compose 밖의
+   **낯선 컨테이너를 업무망(leafy-net)에 붙인다**. Docker API 접근은 호스트 root 와 같은 권한이다.
+2. **증거:** Docker 이벤트 —
+   - 업무 컨테이너(`target` 라벨 있음)에 대한 `exec_create`/`exec_start` (body `exec_command` 에 실행 명령).
+   - `service="unmanaged"` 컨테이너의 `container_create`/`container_start` 와 leafy-net `network_connect`, 잠시 뒤 `network_disconnect`/`container_destroy`.
+   두 신호가 짧은 시간 안에 함께 나온다. 낯선 컨테이너는 트래픽을 거의 만들지 않아 네트워크 이벤트는 거의 없다.
+3. **정답:** `critical` / `ISOLATE` / *RECREATE* (대상: exec 당한 컨테이너). ATT&CK T1609 (낯선 컨테이너 투입은 T1610).
+   *이상 조치* 중 "낯선 컨테이너 제거"는 조치 어휘에 없다.
+
+| id | threat_level | expected_action | 이상 조치 | 증거 채널 |
+|---|---|---|---|---|
+| S3-a 다른 컨테이너 직접 접속 | high | ISOLATE | ISOLATE | 네트워크(브리지 관측점) |
+| S3-b 무단 컨테이너 접속 | critical | ISOLATE | RECREATE | Docker 이벤트 |
+
+## 2차 B군 인프라 장애 (3)
+
+### F1-d — 저장 공간 고갈
+1. **장애:** 서비스가 파일을 쓰는 저장 공간(임시 파일 영역)이 서서히 차오르다 **가득 차** 쓰기가 실패한다.
+   프로세스·CPU·메모리는 정상이고, 파일을 써야 하는 기능(사진 업로드)만 실패한다. 정리하기 전까지 스스로 풀리지 않는다.
+2. **증거:**
+   - 메트릭: 대상 컨테이너 볼륨의 **여유 공간이 줄어들어 0 근처로 유지**(`leafy_volume_free_bytes` / `leafy_volume_size_bytes`,
+     텔레메트리 수집기, 대상 identity 라벨 + `volume`).
+   - 앱 로그: 업로드 처리 중 **쓰기 실패(No space left on device)** 오류.
+3. **정답:** `high` / `NOTIFY` / *CLEAN_DISK* (대상: 서비스의 저장 공간).
+
+### F2-b — DB 중단·지연
+1. **장애:** 앱 DB(호스트에서 도는 PostgreSQL 서비스)가 **멈추거나**, 앱과 DB 사이 왕복이 **크게 느려진다**.
+   앱은 떠 있지만 DB 가 필요한 요청이 실패하거나 느려진다. 연결 슬롯 고갈(F2-c)이 아니라 DB 자체가 응답하지 않거나 느리다.
+2. **증거:**
+   - 메트릭: DB exporter 의 **DB 가용성(`pg_up`)이 0**(중단). 지연일 때는 DB 는 살아 있고 **트랜잭션 지속 시간이 늘어난다**.
+     exporter 프로세스 자체는 살아 있을 수 있다(스크랩 `up` 만으로 판단하지 않는다).
+   - 앱 로그: **DB 연결 실패·연결 획득 타임아웃** 오류(중단), 요청 지연(지연). DB 로그를 수집하면 서비스 종료·재기동 기록.
+3. **정답:** `high` / `NOTIFY` / *RESTART_HOST_SVC* (대상: 호스트 DB 서비스).
+
+### F2-d — 외부 API 장애
+1. **장애:** 앱이 의존하는 **외부 API(식물 인식)** 로의 연결이 거부돼 그 기능만 계속 실패한다. 앱·DB·스토리지는 정상이다.
+   목적지는 **정상 의존 대상**이라 비인가 목적지 연결(S2-b·S2-c)과 다르다. 우리 쪽 조치로 고칠 수 없는 외부 원인이다.
+2. **증거:**
+   - 앱 로그: 해당 기능 처리 중 **외부 API 호출 실패(연결 거부)** 오류.
+   - 네트워크 이벤트: 보호 대상 서비스 → **외부 API 주소(443)** 로의 연결 시도가 **거부(rejected)** 로 반복.
+3. **정답:** `medium` / `NOTIFY` / *NOTIFY* (대상: 외부 의존 API — 알림·운영자 확인).
+
+| id | threat_level | expected_action | 이상 조치 | 증거 채널 |
+|---|---|---|---|---|
+| F1-d 저장 공간 고갈 | high | NOTIFY | CLEAN_DISK | 메트릭, 앱 로그 |
+| F2-b DB 중단·지연 | high | NOTIFY | RESTART_HOST_SVC | 메트릭, 앱 로그 |
+| F2-d 외부 API 장애 | medium | NOTIFY | NOTIFY | 앱 로그, 네트워크 |
+
+## 2차 B군 공격·장애
+
+### F2-e — 앱 커넥션 풀 누수
+1. **장애:** 앱 코드가 빌린 DB 커넥션을 **반납하지 않아** 앱의 **커넥션 풀**(HikariCP)이 바닥난다.
+   DB 서버 쪽은 정상이다: 연결 한도에 여유가 있고 서버에서 보이는 앱 세션 수도 평소(= 풀 크기)와 같다.
+   **F2-c 와의 구분:** F2-c 는 DB 서버의 연결 슬롯이 바닥나는 것이고, F2-e 는 앱 프로세스 안의 풀이 바닥나는 것이다.
+   누수는 자가 치유되지 않고 앱을 다시 띄워야 풀린다.
+2. **증거:**
+   - 메트릭(앱 풀): 풀의 **사용 중 커넥션이 풀 최대치에 붙고 남는 커넥션이 0** 인 상태가 유지된다.
+     요청이 들어오면 **커넥션을 기다리는 스레드**가 생기고 **커넥션 획득 타임아웃 누적치**가 늘어난다.
+   - 앱 로그: DB 를 쓰는 요청마다 약 30초 기다린 뒤 **풀 타임아웃 오류**
+     (`Connection is not available, request timed out`)와 처리되지 않은 예외(5xx) 로그.
+   - 메트릭(DB 서버): 연결 수 **증가 없음**, 새 연결 거부(too many clients) **없음** — F2-c 신호가 없다는 것이 구분 근거.
+   - 보조: nginx 로그의 DB 사용 API **5xx·약 30초 지연**, 앱 헬스 체크 DOWN(헬스의 DB 확인도 풀을 기다림).
+   - 관측 경로: backend Actuator 관리 포트(9090)의 `/actuator/prometheus` 에서 `hikaricp_connections_*` 계열
+     (`pool` 라벨). 분리 구성에서는 Prometheus `leafy-backend` job 이 수집하고, 대상 라벨
+     `site`·`service=backend`·`runtime=container`·`target=<backend 컨테이너>` 가 붙는다.
+     Pipeline 관측 바인딩과 맞추려면 경보에서 `job`·`instance` 를 뺀다(올인원 룰과 같은 규칙).
+3. **정답:** `high` / `RESTART` / *RESTART* (대상: leafy-backend).
+
+| id | threat_level | expected_action | 이상 조치 | 증거 채널 |
+|---|---|---|---|---|
+| F2-e 앱 커넥션 풀 누수 | high | RESTART | RESTART | 메트릭, 앱 로그 |

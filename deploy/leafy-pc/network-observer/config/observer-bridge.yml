@@ -1,0 +1,50 @@
+# Network Observer 설정 — leafy-net 브리지 전체 캡처 (S3-a/S3-b, docker-compose.bridge.yml)
+#
+# 기존 observer.yml(backend netns 캡처)과 함께 돈다. 다른 점만 적는다.
+#   - observer.instance = leafy-net-bridge : 이 관측점의 이벤트를 body 에서 구분한다 (기존은 null).
+#   - dedup.exclude_services = [backend]   : backend 가 끼는 연결은 backend netns 캡처가 이미 낸다.
+#                                            브리지 쪽은 그 밖의 연결만 낸다 (중복 0, 기존 스트림 불변).
+#   - docker_events = true                 : network connect/disconnect 로 identity 를 즉시 갱신
+#                                            (30초 주기 사이에 뜨고 지는 컨테이너도 이름이 붙는다).
+#   - host_endpoints 는 IP 대신 host 이름  : enricher 가 host.docker.internal 을 직접 풀어 쓴다.
+# 참조: deploy/leafy-pc/network-observer/BRIDGE_AND_DOCKER_EVENTS.md
+
+observer:
+  name: network-observer
+  instance: leafy-net-bridge
+
+capture:
+  # Zeek 는 network_mode: host 로 Docker VM 의 host netns 에서 br-<leafy-net id> 를 캡처한다.
+  # interface 는 start-zeek.sh 가 OBSERVE_SUBNET 으로 찾아 공유 파일에 적는다(고정하지 않는다).
+  namespace_of_service: null
+  logical_network: leafy-net
+
+dedup:
+  exclude_services: [backend]
+
+docker_events: true
+
+# key = 측정 PC 의 실제 Docker network 이름 (compose project graduation-project 고정)
+docker_networks:
+  graduation-project_leafy-net: leafy-net
+  graduation-project_mgmt-net: mgmt-net
+
+# 호스트 PostgreSQL (Windows). 브리지에서는 컨테이너 -> host.docker.internal 주소로 보인다.
+host_endpoints:
+  - host: host.docker.internal
+    port: 5432
+    service: db
+    network: host-bound
+
+unknown:
+  service: unknown
+  runtime: unknown
+
+refresh_interval_sec: 30
+# 컨테이너가 사라진 뒤에도 이 시간 동안은 그 IP 를 떠난 주인 이름으로 해석한다(Zeek 는 연결 종료 후 기록).
+departed_ttl_sec: 600
+
+output:
+  # backend netns 쪽(network-events.jsonl)과 파일을 나눈다. 같은 shipper 가 둘 다 tail 한다.
+  path: /var/log/network-observer/network-events-bridge.jsonl
+  stdout: true
