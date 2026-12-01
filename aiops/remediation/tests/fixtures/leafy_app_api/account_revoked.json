@@ -1,0 +1,1 @@
+{"target":"leafy-backend","resource":{"id":"123","role":"USER"},"version":"1","locked":false,"lock_expires_at":null,"sessions_revoked":true,"last_operation":{"action":"REVOKE_SESSION","idempotency_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","at":"2026-11-30T00:00:00Z"}}
