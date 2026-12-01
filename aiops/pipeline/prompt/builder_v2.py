@@ -16,6 +16,7 @@ legacy(prompt/builder.py) 대비 바뀐 점 — 11-01 측정에서 드러난 결
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -23,15 +24,18 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 from correlation import to_instant
-from prompt.log_line import account_values, is_priority, pattern_key, render_compact
+from prompt.log_line import account_values, is_priority, path_values, pattern_key, render_compact
 from prompt.network_section import build_network_section_v2
-from schemas.actions import (ACCOUNT_ID_PATTERN, ACCOUNT_TARGET_PREFIX, ACTION_TYPES, INCIDENT_CLASSES,
-                             NO_TARGET_ACTIONS, TARGET_NAME_PATTERN, THREAT_LEVELS)
+from schemas.actions import (ACCOUNT_ID_PATTERN, ACCOUNT_TARGET_PREFIX, ACTION_PARAMETERS, ACTION_TYPES,
+                             INCIDENT_CLASSES, NO_TARGET_ACTIONS, RATE_LIMIT_BURSTS, RECOMMEND_SCOPE,
+                             ROUTE_PATTERN, TARGET_NAME_PATTERN, THREAT_LEVELS)
 
 # 섹션별 토큰 예산 (num_ctx 4096 - num_predict 400 = 3696 안에 system 포함)
-SECTION_BUDGETS = {"alert": 300, "metrics": 350, "logs": 1300, "network": 500, "targets": 80}
+SECTION_BUDGETS = {"alert": 300, "metrics": 350, "logs": 1300, "network": 500, "targets": 80, "actions": 200}
 MAX_ACCOUNT_CANDIDATES = 5
+MAX_PARAMETER_CANDIDATES = 3   # 2차 조치 파라미터 키 하나당 보여 줄 관측 값 수
 _ACCOUNT_RE = re.compile(ACCOUNT_ID_PATTERN)
+_ROUTE_RE = re.compile(ROUTE_PATTERN)
 CHARS_PER_TOKEN = 3          # 보수적 추정 (로그·숫자는 영어 산문보다 토큰이 많다)
 MAX_SERIES_PER_METRIC = 2
 REPS_PER_PATTERN = 2
@@ -44,7 +48,9 @@ FIELDS (all required):
 - root_cause: at most 2 sentences (max 400 characters): the cause and why the chosen action fits.
 - incident_class: one of {" | ".join(INCIDENT_CLASSES)}. benign = normal activity or a false positive.
 - action_type: one of {" | ".join(ACTION_TYPES)}.
+- action_type may also be an action listed in the RECOMMEND-ONLY ACTIONS section, when that section is present.
 - action_targets: exactly one value from the ACTION TARGETS section, or [] when action_type is {" or ".join(NO_TARGET_ACTIONS)}. LOCK_ACCOUNT takes an "{ACCOUNT_TARGET_PREFIX}<id>" value; every other action takes the alert target. Use only listed values; if no listed value fits, choose NOTIFY.
+- action_parameters: {{}} for the actions in ACTION GUIDE. A RECOMMEND-ONLY action needs every parameter it lists, each set to one listed value, and evidence must include an ID shown next to each chosen value.
 - target_evidence: the IDs of the input items where the chosen target value appears; [] when action_targets is [].
 - threat_level: one of {" | ".join(THREAT_LEVELS)}.
 - evidence: the IDs (1 to 5) of the input items you relied on, e.g. ["A1","L2"]. Only IDs that appear in the input.
@@ -330,8 +336,8 @@ def _metrics_section(metrics: dict, anchor_epoch: float, budget):
     return "\n".join(lines), ids, bool(omitted), omitted
 
 
-def _logs_section(logs: list, rule, log_meta: dict | None, budget, targets: dict):
-    """targets 에 {L 증거 ID: [그 줄에 보이는 account:<id>]} 를 채운다."""
+def _logs_section(logs: list, rule, log_meta: dict | None, budget, targets: dict, paths: dict | None = None):
+    """targets 에 {L 증거 ID: [그 줄에 보이는 account:<id>]}, paths 에 {L 증거 ID: [보이는 요청 경로]} 를 채운다."""
     meta = log_meta or {}
     window = (f", {utc(meta['start'])} ~ {utc(meta['end'])}" if meta.get("start") and meta.get("end") else "")
     status = (getattr(logs, "report", None) or {}).get("status")
@@ -387,6 +393,9 @@ def _logs_section(logs: list, rule, log_meta: dict | None, budget, targets: dict
                     for v in account_values(e, _ACCOUNT_RE) if v in shown]
         if accounts:
             targets[f"L{i}"] = list(dict.fromkeys(accounts))
+        found = [p for e in entries[:REPS_PER_PATTERN] for p in path_values(e, _ROUTE_RE) if p in shown]
+        if found and paths is not None:
+            paths[f"L{i}"] = list(dict.fromkeys(found))
     if omitted_lines:
         lines.append(f"({omitted_lines} lines omitted in {omitted_groups} patterns: budget)")
     return "\n".join(lines), ids, bool(omitted_lines), omitted_lines
@@ -418,13 +427,96 @@ def _targets_section(targets: dict) -> tuple[str, dict]:
     return "\n".join(lines), kept
 
 
+# 2차 조치 한 줄 설명 (권장 전용 — Remediation 으로 보내지 않는다)
+RECOMMEND_GUIDE = {
+    "BLOCK_EGRESS": "a container talks to a suspicious external destination (e.g. C2); block only that destination",
+    "BLOCK_PATH": "attack requests (injection, traversal) hit one URL path; block that path",
+    "RATE_LIMIT": "abusive request volume on one URL path; limit that path",
+    "MAINTENANCE_MODE": "the whole site must be taken offline behind a maintenance page",
+    "REVOKE_SESSION": "one account's login session is hijacked or abused; revoke its sessions",
+    "DISABLE_FEATURE": "one application feature is being abused; turn it off",
+    "DISABLE_DB_ROLE": "one database role is used for an attack; disable its login",
+    "RESTRICT_BUCKET": "a storage bucket is exposed; remove anonymous access",
+    "DISABLE_KEY": "a storage access key is abused; disable it",
+    "RESTART_HOST_SVC": "the host database service is down or hung; restart it",
+    "CLEAN_DISK": "the host disk is full; remove old closed logs",
+}
+
+
+def _egress_values(alert_labels: dict, alert_text: str) -> dict:
+    """경보 라벨의 목적지 tuple. ALERT(A1) 에 그대로 보이는 값만 후보로 쓴다."""
+    def field(name):
+        for key in ("v2_" + name, name):
+            if alert_labels.get(key) not in (None, ""):
+                return key, str(alert_labels[key])
+        return None, None
+    (ik, ip), (pk, port), (rk, proto) = field("dst_ip"), field("dst_port"), field("protocol")
+    try:
+        addr = ipaddress.IPv4Address(ip)
+        port_num = int(port)
+    except (ValueError, TypeError):
+        return {}
+    if (str(addr) != ip or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified
+            or str(port_num) != port or not 1 <= port_num <= 65535 or proto not in ("tcp", "udp")):
+        return {}
+    if any(f"{k}={v}" not in alert_text for k, v in ((ik, ip), (pk, port), (rk, proto))):
+        return {}   # 라벨 줄이 예산으로 잘려 LLM 이 볼 수 없다
+    return {"destination_ip": {ip: ["A1"]}, "destination_port": {port_num: ["A1"]}, "protocol": {proto: ["A1"]}}
+
+
+def _by_value(per_evidence: dict, strip: str = "") -> dict:
+    """{증거 ID: [값]} -> {값: [증거 ID]} (먼저 나온 값부터 MAX_PARAMETER_CANDIDATES 개)."""
+    out = {}
+    for eid, values in per_evidence.items():
+        for v in values:
+            if not v.startswith(strip):
+                continue
+            v = v[len(strip):]
+            if v in out or len(out) < MAX_PARAMETER_CANDIDATES:
+                out.setdefault(v, []).append(eid)
+    return out
+
+
+def _recommend_section(identity, alert_labels: dict, alert_text: str, paths: dict, targets: dict, budget):
+    """
+    관측 identity 에 맞는 2차 조치 중 파라미터 후보가 현재 증거에 모두 있는 것만 보여 준다.
+    반환: (본문 | "", {조치: {파라미터: {값: [근거 증거 ID]}}}, 예산으로 뺀 조치 수).
+    burst 는 정책 값이라 근거 ID 가 없다. identity 를 모르면 후보가 없다 (fail closed).
+    조치를 빼도 관측 입력이 잘린 것은 아니므로 truncated 로 치지 않는다.
+    """
+    service, runtime = getattr(identity, "service", None), getattr(identity, "runtime", None)
+    actions = [a for (s, r), acts in RECOMMEND_SCOPE.items()
+               if service and r == runtime and s in (service, "*") for a in acts]
+    accounts = _by_value(targets, ACCOUNT_TARGET_PREFIX)
+    sources = {"path": _by_value(paths), "burst": {b: [] for b in RATE_LIMIT_BURSTS},
+               "account_id": accounts, "role_id": accounts, **_egress_values(alert_labels, alert_text)}
+    header = "\n=== RECOMMEND-ONLY ACTIONS (logged for a human, never executed; target = the alert target) ==="
+    lines, candidates, omitted = [header], {}, 0
+    for action in dict.fromkeys(actions):
+        offered = {key: sources.get(key) for key in ACTION_PARAMETERS[action]}
+        if not all(offered.values()):
+            continue
+        params = " | ".join(f"{key}: " + ", ".join(
+            json.dumps(v) + (f" ({','.join(ids)})" if ids else "") for v, ids in values.items())
+            for key, values in offered.items()) or "no parameters"
+        line = f"- {action}: {RECOMMEND_GUIDE[action]}. {params}"
+        if est_tokens("\n".join(lines + [line])) > budget:
+            omitted += 1
+            continue
+        lines.append(line)
+        candidates[action] = offered
+    if not candidates:
+        return "", {}, omitted
+    return "\n".join(lines), candidates, omitted
+
+
 class PromptBuilderV2:
     def build(self, alert, metrics: dict, logs: list[dict], container_name: str | None = None,
               network=None, rule=None, received_at=None, log_meta: dict | None = None,
               policy=None, identity=None, evidence_sources=None) -> dict:
         """
         반환: system, user, evidence_ids(프롬프트에 붙인 ID), target_values({증거 ID: 대상 후보}),
-        truncated(섹션 하나라도 잘림),
+        action_candidates({2차 조치: {파라미터: {값: [근거 증거 ID]}}}), truncated(섹션 하나라도 잘림),
         sections(섹션별 추정 토큰·예산·잘림·생략 수), builder="v2".
         """
         if policy is None:
@@ -434,19 +526,24 @@ class PromptBuilderV2:
         # 관측 target 은 ALERT(A1)에 나온다. 계정은 LOGS 줄에서 모은다 (_logs_section).
         target_values = ({"A1": [container_name]}
                          if container_name and re.fullmatch(TARGET_NAME_PATTERN, container_name) else {})
+        paths = {}
         parts = {
             "alert": _alert_section(alert, container_name, rule, received_at, SECTION_BUDGETS["alert"],
                                     identity, evidence_sources),
             "metrics": _metrics_section(metrics, anchor, SECTION_BUDGETS["metrics"]),
             "logs": _logs_section(logs if logs is not None else [], rule, log_meta, SECTION_BUDGETS["logs"],
-                                  target_values),
+                                  target_values, paths),
             "network": _network_section(network, policy, SECTION_BUDGETS["network"]),
         }
         targets_text, target_values = _targets_section(target_values)
         parts["targets"] = (targets_text, [], False, 0)
+        actions_text, action_candidates, actions_omitted = _recommend_section(
+            identity, _labels(alert), parts["alert"][0], paths, target_values, SECTION_BUDGETS["actions"])
+        parts["actions"] = (actions_text, [], False, actions_omitted)
         sections, evidence_ids, texts = {}, [], []
         for name, (text, ids, truncated, omitted) in parts.items():
-            texts.append(text)
+            if text:
+                texts.append(text)
             evidence_ids.extend(ids)
             sections[name] = {"tokens_est": est_tokens(text), "budget": SECTION_BUDGETS[name],
                               "truncated": truncated, "omitted": omitted}
@@ -459,6 +556,7 @@ class PromptBuilderV2:
             "user": user,
             "evidence_ids": evidence_ids,
             "target_values": target_values,
+            "action_candidates": action_candidates,
             "truncated": any(s["truncated"] for s in sections.values()),
             "sections": sections,
             "builder": "v2",

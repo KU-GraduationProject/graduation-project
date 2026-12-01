@@ -79,6 +79,7 @@ class TestContextCapture(unittest.TestCase):
         self.assertEqual(ctx["log_query"]["limit"], 200)
         self.assertEqual(ctx["received_at"], RECEIVED.isoformat())
         self.assertEqual(ctx["identity_status"], "source_unknown")
+        self.assertIn("service", ctx["identity"])   # 2차 조치 후보(#109)를 하네스가 재현할 수 있게
         # 마스킹: 원문 비밀값이 파일 어디에도 없다. JSON 줄은 JSON 그대로 남는다
         for secret in ("hunter2", "abc123secret", "eyJabc.def.ghi", "zzz999"):
             self.assertNotIn(secret, raw)

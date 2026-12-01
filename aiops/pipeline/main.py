@@ -327,7 +327,7 @@ async def analyze_alerts(alerts: list[Alert], received_at: datetime | None = Non
                 try:
                     path = save_context(settings.context_capture_dir, build_context(
                         alert, received_at, identity.target, rule, metrics, logs, log_meta, network,
-                        settings.prompt_builder, identity_status))
+                        settings.prompt_builder, identity_status, identity))
                     logger.info(f"[Pipeline] context saved: {path}")
                 except Exception as e:  # 평가용 저장 실패가 분석을 막지 않는다
                     logger.warning(f"[Pipeline] context 저장 실패: {e}")
@@ -940,7 +940,8 @@ async def call_llm(prompt: dict) -> LLMAnalysisResult:
     """
     evidence_ids = prompt.get("evidence_ids")   # legacy 프롬프트는 증거 ID 가 없다 (None)
     target_values = prompt.get("target_values")  # legacy 프롬프트는 대상 후보가 없다 (None)
-    fmt = output_schema(evidence_ids, target_values)
+    action_candidates = prompt.get("action_candidates")  # 2차 조치 후보 (v2 만, #109)
+    fmt = output_schema(evidence_ids, target_values, action_candidates)
     last_raw: str | None = None
     result = LLMAnalysisResult.invalid(["llm_call_failed"])
 
@@ -956,7 +957,7 @@ async def call_llm(prompt: dict) -> LLMAnalysisResult:
                 last_raw, evidence_ids=evidence_ids,
                 done_reason=data.get("done_reason"), prompt_eval_count=data.get("prompt_eval_count"),
                 num_ctx=settings.llm_num_ctx, num_predict=settings.llm_num_predict,
-                target_values=target_values,
+                target_values=target_values, action_candidates=action_candidates,
             )
             if result.analysis_status == "valid":
                 return result

@@ -252,3 +252,12 @@ def account_values(entry: dict, pattern) -> list[str]:
         text = entry["line"] if rec is None else _raw_text(rec)
     found += _ACCOUNT_IN_TEXT.findall(text)
     return [v for v in dict.fromkeys(found) if pattern.fullmatch(v)]
+
+
+def path_values(entry: dict, pattern) -> list[str]:
+    """
+    요청 경로(request_uri/uri, 쿼리 제외). 로그 값은 신뢰하지 않는다 — pattern(형식)에 맞는 값만
+    돌려주고, 호출 측은 그 값이 프롬프트에 실제로 보이는지 다시 확인한다.
+    """
+    path = compact_fields(entry)["path"].partition("?")[0]
+    return [path] if path and pattern.fullmatch(path) else []

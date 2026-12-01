@@ -120,7 +120,7 @@ def capture_on_alert(scenario_id, alert, observations, out_dir=DEFAULT_FIXTURE_D
 _DATA_DIR = os.getenv("V2_FIXTURE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures_data"))
 DEFAULT_RUN_LOG = os.getenv("V2_RUN_LOG", os.path.join(_DATA_DIR, "runs.jsonl"))
 # 하네스(aiops/eval/harness.py)가 읽는 observations 키
-OBSERVATION_KEYS = ("received_at", "container", "rule", "metrics", "logs", "log_query", "network")
+OBSERVATION_KEYS = ("received_at", "container", "rule", "metrics", "logs", "log_query", "network", "identity")
 
 
 def _ts(value: str) -> float:
