@@ -25,6 +25,10 @@ sys.path.insert(0, str(ROOT / "aiops/pipeline"))
 from identity import parse_bindings, resolve_identity
 
 
+def observer_config():
+    return yaml.safe_load((ROOT / "aiops/network-observer/config/observer.yml").read_text())["observer"]
+
+
 def policy():
     return yaml.safe_load((ROOT / "aiops/policy/allowlist.yml").read_text())
 
@@ -57,7 +61,10 @@ class AllInOneContractTests(unittest.TestCase):
     def test_repo_profile_is_the_compose_fixed_identity(self):
         c = gen.profile_from_repo()
         self.assertEqual(c["targets"], v2.ALLINONE["targets"])
-        self.assertEqual(c["network"], {"observer": "network-observer", "observer_instance": None})
+        observer = observer_config()
+        self.assertEqual(c["network"], {"observer": observer["name"], "observer_instance": observer["instance"]})
+        self.assertIsInstance(observer["instance"], str)
+        self.assertTrue(observer["instance"].strip())
         self.assertEqual(c["postgres_exporter"], v2.ALLINONE["postgres_exporter"])
         self.assertEqual(c["thresholds"], v2.DEFAULTS)
 
@@ -70,7 +77,10 @@ class AllInOneContractTests(unittest.TestCase):
                    lambda c: c.update(mode="split"),
                    lambda c: c.update(version=True),
                    lambda c: c["thresholds"].update(login_failures=3),
-                   lambda c: c["network"].update(observer_instance="capture-1"),
+                   lambda c: c["network"].update(observer_instance=None),
+                   lambda c: c["network"].update(observer_instance=""),
+                   lambda c: c["network"].update(observer_instance="  "),
+                   lambda c: c["network"].update(extra="x"),
                    lambda c: c["network"].update(observer="other-observer"),
                    lambda c: c["postgres_exporter"].update(database="other"),
                    lambda c: c["postgres_exporter"].update(instance="10.0.0.5:9187")]
@@ -99,7 +109,7 @@ class AllInOneContractTests(unittest.TestCase):
 
     def test_rules_bind_only_existing_labels_and_no_machine_specific_values(self):
         text = "".join(p.read_text() for p in gen.OUTPUTS.values())
-        for forbidden in ("ts.net", "/docker/" + "0" * 4, "expected_action", "incident_class", "observer_instance=\""):
+        for forbidden in ("ts.net", "/docker/" + "0" * 4, "expected_action", "incident_class", "<nil>"):
             self.assertNotIn(forbidden, text)
         for r in rules("loki"):
             if 'log_type="network"' not in r["expr"]:
@@ -167,7 +177,9 @@ class AllInOneContractTests(unittest.TestCase):
             self.assertEqual(row.match, {"site": "allinone", "target": targets[service]})
             self.assertEqual(row.logs, {"site": "allinone", "service": service, "runtime": "container",
                                         "container_name": targets[service]})
-            self.assertEqual((row.metrics, row.network), ({}, {}))
+            self.assertEqual(row.metrics, {})
+            network = gen.profile_from_repo()["network"]
+            self.assertEqual(row.network, network if service == "backend" else {})
         for rule in rules("loki") + rules("prometheus"):
             labels, annotations = rule["labels"], rule["annotations"]
             with self.subTest(alert=rule["alert"], labels=labels):
@@ -175,6 +187,36 @@ class AllInOneContractTests(unittest.TestCase):
                 self.assertEqual((identity.target, status), (labels["target"], "resolved"))
                 for extras in ({"id": "/docker/" + "a" * 64}, {"target": "leafy-unmapped"}):
                     self.assertNotEqual(resolve_identity({**labels, **extras}, annotations, rows)[2], "resolved")
+
+    def test_observer_instance_flows_from_observer_yml_to_rules_and_backend_binding(self):
+        instance = observer_config()["instance"]
+        network_rules = [r for r in rules("loki") if 'log_type="network"' in r["expr"]]
+        self.assertLessEqual({"V2RepeatedExternalConnections", "V2InternalPortScan"}, {r["alert"] for r in network_rules})
+        for r in network_rules:
+            self.assertIn("| v2_observer_instance=" + json.dumps(instance) + " ", r["expr"])
+            self.assertNotIn("<nil>", r["expr"])
+        backend = next(row for row in bindings() if row.identity.service == "backend")
+        self.assertEqual(backend.network["observer_instance"], instance)
+
+    def test_generated_bindings_env_parses(self):
+        rows = bindings()  # parse_bindings raises on any contract violation
+        self.assertEqual([row.identity.service for row in rows if row.network], ["backend"])
+
+    def test_generator_fails_on_null_or_empty_instance(self):
+        source = (ROOT / "aiops/network-observer/config/observer.yml").read_text()
+        for value in (None, "", "  "):
+            with self.subTest(instance=value), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                for rel in ("docker-compose.yml", "monitoring/prometheus/prometheus.yml"):
+                    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (root / rel).write_text((ROOT / rel).read_text())
+                cfg = yaml.safe_load(source)
+                cfg["observer"]["instance"] = value
+                path = root / "aiops/network-observer/config/observer.yml"
+                path.parent.mkdir(parents=True)
+                path.write_text(yaml.safe_dump(cfg))
+                with self.assertRaises(ValueError):
+                    gen.profile_from_repo(root)
 
     def test_split_mode_output_unchanged_and_guard_kept(self):
         b = release.render(profile(), split_config())
@@ -210,11 +252,13 @@ class AllInOneNativeLogTests(unittest.TestCase):
         bad = ['{"fixture_id":"textline","message":"GET /../etc/passwd"}', {"fixture_id": "array-uri", "request_uri": ["/../x"]}]
         self.assertEqual(native_matches(p, normal + scan + attack + bad), {"raw", "enc", "dbl", "win", "passwd"})
 
-    def test_native_null_observer_instance_backend_only(self):
-        base = {"observer": "network-observer", "observer_instance": None, "src_container": "leafy-backend"}
+    def test_native_configured_observer_instance_backend_only(self):
+        observer = observer_config()
+        base = {"observer": observer["name"], "observer_instance": observer["instance"], "src_container": "leafy-backend"}
         p = v2.allinone_network_pipeline(gen.profile_from_repo())
         rows = [event(fixture_id="ok", **base), event(fixture_id="other-observer", **{**base, "observer": "x"}),
-                event(fixture_id="has-instance", **{**base, "observer_instance": "capture-1"}),
+                event(fixture_id="null-instance", **{**base, "observer_instance": None}),
+                event(fixture_id="other-instance", **{**base, "observer_instance": observer["instance"] + "-other"}),
                 event(fixture_id="other-container", **{**base, "src_container": "leafy-frontend"}),
                 event(fixture_id="other-service", **{**base, "src_service": "frontend"})]
         self.assertEqual(native_matches(p, rows), {"ok"})

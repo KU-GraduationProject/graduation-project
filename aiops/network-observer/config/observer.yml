@@ -8,8 +8,9 @@
 observer:
   # Canonical Event의 `observer` 필드 값
   name: network-observer
-  # 복수 배치 시 구분자. 단일 배치면 null
-  instance: null
+  # 관측점 이름표. Pipeline 네트워크 바인딩과 올인원 룰이 이 값으로 관측점을 식별한다.
+  # 비우면 안 된다. 바꾸면 python tools/rulepack/generate_v2_allinone.py 로 재생성한다.
+  instance: allinone-backend-netns
 
 capture:
   # observer가 공유하는 network namespace의 대상 컨테이너.

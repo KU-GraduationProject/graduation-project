@@ -180,11 +180,12 @@ def build(release, config, allowlist):
 # Identity comes from compose-fixed container names, never from per-machine IDs,
 # addresses or container recreation. Loki app streams carry service/container_name/
 # runtime (their `source` label is stdout/stderr, not a producer). Zeek events carry
-# observer="network-observer" and observer_instance=null.
+# observer="network-observer" and the observer_instance set in observer.yml, which the
+# generator copies into both the rules and the backend network binding.
 ALLINONE = {
     "site": "allinone", "source": "allinone-compose",
     "targets": {"frontend": "leafy-frontend", "backend": "leafy-backend", "minio": "leafy-minio", "db": "leafy-db"},
-    "network": {"observer": "network-observer", "observer_instance": None},
+    "network": {"observer": "network-observer"},  # observer_instance comes from observer.yml
     "postgres_exporter": {"job": "postgres-exporter", "instance": "postgres-exporter:9187", "database": "leafy"},
 }
 # Real traversal only (raw, single or double encoded); known-path probes such as
@@ -204,17 +205,25 @@ def validate_allinone(config):
     if (not isinstance(targets, dict) or not targets
             or any(type(n) is not str or ALLINONE["targets"].get(s) != n for s, n in targets.items())):
         raise ValueError("all-in-one targets must be the compose-fixed container names")
-    if config["network"] is not None and (config["network"] != ALLINONE["network"] or "backend" not in targets):
-        raise ValueError("all-in-one network requires the compose zeek observer on backend")
+    net = config["network"]
+    if net is not None and (not isinstance(net, dict) or set(net) != {"observer", "observer_instance"}
+                            or net["observer"] != ALLINONE["network"]["observer"]
+                            or not isinstance(net["observer_instance"], str) or not net["observer_instance"].strip()
+                            or "backend" not in targets):
+        raise ValueError("all-in-one network requires the compose zeek observer with a nonempty instance on backend")
     if config["postgres_exporter"] is not None and (config["postgres_exporter"] != ALLINONE["postgres_exporter"] or "db" not in targets):
         raise ValueError("all-in-one DB requires the compose postgres-exporter for leafy-db")
 
 
 def allinone_network_pipeline(config, event_type="connection"):
     net = config["network"]
-    p = json_fields(selector({"log_type": "network", "src_service": "backend", "event_type": event_type}),
-                    ("observer", "src_container", "src_service", "event_type", "dst_service", "dst_ip", "connection_id", "protocol"),
-                    ("dst_port",), ("observer_instance",))
+    stream = selector({"log_type": "network", "src_service": "backend", "event_type": event_type})
+    fields = ("observer", "src_container", "src_service", "event_type", "dst_service", "dst_ip", "connection_id", "protocol")
+    if net["observer_instance"] is None:  # split mode (SPLIT_NETWORK) still counts null-instance events
+        p = json_fields(stream, fields, ("dst_port",), ("observer_instance",))
+    else:  # all-in-one: exact match on the instance from observer.yml, same as the release path
+        p = (json_fields(stream, (fields[0], "observer_instance", *fields[1:]), ("dst_port",))
+             + ' | v2_observer_instance=' + json.dumps(net["observer_instance"]))
     return (p + ' | v2_observer=' + json.dumps(net["observer"])
             + ' | v2_src_container=' + json.dumps(config["targets"]["backend"])
             + ' | v2_src_service="backend" | v2_event_type=' + json.dumps(event_type)

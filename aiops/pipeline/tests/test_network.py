@@ -245,5 +245,44 @@ class MalformedTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(nc.query_complete)
 
 
+
+REPO = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+
+
+def allinone_backend_binding():
+    """생성된 올인원 기본 바인딩(aiops/policy/observation-bindings.allinone.env)의 backend 행"""
+    with open(os.path.join(REPO, "aiops/policy/observation-bindings.allinone.env")) as f:
+        line = next(l for l in f.read().splitlines() if l.startswith("OBSERVATION_BINDINGS='"))
+    rows = parse_bindings(line.removeprefix("OBSERVATION_BINDINGS='").removesuffix("'"))
+    return next(b for b in rows if b.identity.service == "backend")
+
+
+class AllInOneBindingTest(unittest.IsolatedAsyncioTestCase):
+    """올인원 S2-b/S2-d: 룰이 세는 이벤트를 Pipeline도 같은 observer_instance로 읽는다"""
+
+    async def test_generated_backend_binding_reads_same_instance_only(self):
+        import yaml
+        with open(os.path.join(REPO, "aiops/network-observer/config/observer.yml")) as f:
+            observer = yaml.safe_load(f)["observer"]
+        b = allinone_backend_binding()
+        self.assertEqual(b.network, {"observer": observer["name"], "observer_instance": observer["instance"]})
+        ctx = CorrelationContext.around("backend", ANCHOR, WINDOW, identity=b.identity, binding=b)
+        base = dict(observer=observer["name"], observer_instance=observer["instance"],
+                    src_container=b.identity.target, dst_container="external", dst_service="unknown",
+                    dst_runtime="unknown")
+        ok = event("backend", "unknown", "2026-10-04T04:58:00.000Z", "A1", dst_port=443, **base)
+        null = event("backend", "unknown", "2026-10-04T04:58:10.000Z", "A2", dst_port=443,
+                     **{**base, "observer_instance": None})
+        other = event("backend", "unknown", "2026-10-04T04:58:20.000Z", "A3", dst_port=443,
+                      **{**base, "observer_instance": "leafy-net-bridge"})
+        loki = FakeLoki.of(ok, null, other)
+        nc = await loki.collector().fetch(ctx)
+        self.assertNotIn("scope_unavailable", nc.errors)
+        self.assertEqual([e["connection_id"] for e in nc.events], ["A1"])
+        self.assertEqual(nc.skipped, 2)
+        for q in loki.queries:
+            self.assertIn("observer_instance=" + json.dumps(observer["instance"]), q)
+
+
 if __name__ == "__main__":
     unittest.main()

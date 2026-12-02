@@ -127,10 +127,22 @@ PYTHONPATH=scenarios python -m unittest discover -s scenarios/v2/tests -v
 
 - 대상은 compose가 고정한 `leafy-frontend/backend/minio/db`만 허용한다. 다른 이름·placeholder·임계값 변경은 거부한다.
 - 로그는 실제 stream 라벨 `service`·`container_name`·`runtime="container"`에만 건다(올인원 Loki의 `source`는 stdout/stderr).
-  네트워크는 zeek 관측기 `observer="network-observer"`, `observer_instance=null`, `src_container="leafy-backend"`만 센다.
+  네트워크는 zeek 관측기 `observer="network-observer"`, `src_container="leafy-backend"`이고 `observer_instance`가
+  `aiops/network-observer/config/observer.yml`의 `observer.instance` 값과 같은 이벤트만 센다. 생성기는 같은 값을 backend
+  기본 바인딩(`aiops/policy/observation-bindings.allinone.env`)의 network 범위에도 넣어, 경보가 센 이벤트를 Pipeline이
+  근거로 읽는다. 관측점이 backend netns에 붙어 있으므로 network 범위는 backend 행에만 있다. instance가 null이거나 비면
+  생성기가 실패한다(network 룰을 조용히 빼지 않는다).
 - 경보 라벨은 site=`allinone`, source=`allinone-compose` 고정값과 service/runtime/target이다.
 - Loki는 `monitoring/loki/rules-allinone`을 마운트한다. 기존 `monitoring/loki/rules`의 원본은 M2~M5 생성기와 Pipeline rulegen의
   고정 입력이라 그대로 두고, 올인원 룰이 대체하는 VulnerabilityScanningDetected·PathTraversalAttempt·UnauthorizedDBAccess만 뺀 사본을 쓴다.
 - 반출 2종은 기존 UnauthorizedDataTransfer/Early(같은 allowlist)가 같은 사건을 잡으므로 V2 반출 룰은 만들지 않는다.
 - 컨테이너 DB의 V2DBReadSurge는 대상 `leafy-db`에 한해 ISOLATE·KILL_SESSIONS 제안을 허용한다(정책 엔진·Slack 승인 필수).
   호스트 DB는 계속 NONE/NOTIFY만 허용한다.
+
+### 올인원 운영 주의
+
+- 생성물(`monitoring/loki/rules-allinone/…`, `monitoring/prometheus/rules*/…`, `aiops/policy/observation-bindings.allinone.env`)은
+  손으로 고치지 않는다. 바꿀 것이 있으면 `observer.yml` 같은 원본을 고치고 생성기를 돌려 함께 커밋한다.
+- observer_instance 수정을 받은 뒤 처음 한 번은 network-observer-enricher, Loki, aiops pipeline을 다시 만들어야 새 설정을
+  읽는다. 반영 전에 쌓인 null 이벤트는 세지 않으므로, 반영 후 약 5분(룰 창) 뒤에 실측한다.
+- 프로젝트 `.env`에 `OBSERVATION_BINDINGS`를 직접 넣으면 생성된 기본 바인딩을 덮어쓴다(우선순위: 셸 → 프로젝트 .env → 생성 기본값).

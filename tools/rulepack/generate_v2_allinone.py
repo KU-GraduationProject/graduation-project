@@ -47,7 +47,11 @@ def profile_from_repo(root=ROOT):
     zeek = compose.get("network-observer-zeek")
     if zeek and zeek.get("network_mode") == "service:backend":
         observer = yaml.safe_load((root / "aiops/network-observer/config/observer.yml").read_text())["observer"]
-        network = {"observer": observer["name"], "observer_instance": observer["instance"]}
+        instance = observer.get("instance")
+        if not isinstance(instance, str) or not instance.strip():
+            # Rules and the Pipeline binding both key on this value; never drop network rules silently.
+            raise ValueError("aiops/network-observer/config/observer.yml observer.instance must be a nonempty string")
+        network = {"observer": observer["name"], "observer_instance": instance}
     exporter = None
     prom = yaml.safe_load((root / "monitoring/prometheus/prometheus.yml").read_text())
     for job in prom["scrape_configs"]:
@@ -99,14 +103,18 @@ def prometheus_legacy_copy(targets, root=ROOT):
         document, allow_unicode=True, sort_keys=False)
 
 
-def observation_bindings_env(targets):
+def observation_bindings_env(targets, network=None):
     rows = []
     for service, target in targets.items():
         identity = {"site": v2.ALLINONE["site"], "source": v2.ALLINONE["source"],
                     "service": service, "runtime": "container", "target": target}
-        rows.append({"identity": identity, "match": {"site": identity["site"], "target": target},
-                     "logs": {"site": identity["site"], "service": service,
-                              "runtime": identity["runtime"], "container_name": target}})
+        row = {"identity": identity, "match": {"site": identity["site"], "target": target},
+               "logs": {"site": identity["site"], "service": service,
+                        "runtime": identity["runtime"], "container_name": target}}
+        # Zeek shares backend's network namespace, so backend is the only verified network mapping.
+        if network is not None and service == "backend":
+            row["network"] = {"observer": network["observer"], "observer_instance": network["observer_instance"]}
+        rows.append(row)
     # Compose resolves the second assignment from the project environment first,
     # then falls back to the literal JSON parsed by the first assignment.
     return (HEADER + "# 값 우선순위: 셸, 프로젝트 .env, 아래 기본값\n"
@@ -124,7 +132,7 @@ def render(config, allowlist):
         "prometheus": HEADER + note + yaml.safe_dump({"groups": [{"name": "scenario-v2-allinone-metrics", "interval": "5s", "rules": prom}]},
                                                     allow_unicode=True, sort_keys=False),
         "prometheus_legacy": prometheus_legacy_copy(config["targets"]),
-        "bindings": observation_bindings_env(config["targets"]),
+        "bindings": observation_bindings_env(config["targets"], config["network"]),
     }
 
 
