@@ -1,0 +1,15 @@
+# Require approval for direct Git and GitHub write commands.
+prefix_rule(
+    pattern = ["git", ["commit", "push", "merge"]],
+    decision = "prompt",
+    justification = "Leafy Git collaboration requires explicit user approval.",
+    match = ["git commit -m example", "git push", "git merge example"],
+    not_match = ["git status --short"],
+)
+prefix_rule(
+    pattern = ["gh", "pr", ["create", "merge"]],
+    decision = "prompt",
+    justification = "Leafy pull request writes require explicit user approval.",
+    match = ["gh pr create --draft", "gh pr merge 123"],
+    not_match = ["gh pr view 123"],
+)
