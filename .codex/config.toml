@@ -1,0 +1,19 @@
+default_permissions = "leafy-workspace"
+
+[shell_environment_policy]
+inherit = "core"
+
+[shell_environment_policy.set]
+CLAUDE_CODE_SUBAGENT_MODEL = "sonnet"
+
+[permissions.leafy-workspace]
+extends = ":workspace"
+
+[permissions.leafy-workspace.filesystem.":workspace_roots"]
+"aiops/pipeline/prompt" = "read"
+"aiops/pipeline/schemas/llm_output.py" = "read"
+"aiops/eval" = "read"
+"docs/data-platform/01_DATA_CONTRACT.md" = "read"
+"docs/data-platform/02_STORAGE_DESIGN.md" = "read"
+"docs/data-platform/03_LINEAGE.md" = "read"
+"docs/data-platform/04_DATA_QUALITY.md" = "read"
