@@ -194,7 +194,7 @@ def run_one(fx: dict, builder: str, prompt: dict, rep: int, seed_base: int, chat
                                 action_candidates=prompt.get("action_candidates"))
     record = {
         "fixture": fx["_file"], "scenario_id": fx["scenario_id"], "variant_id": fx.get("variant_id"),
-        "split": fx["_split"], "builder": builder, "rep": rep, "seed": seed,
+        "split": fx["_split"], "synthetic": bool(fx.get("synthetic_alert")), "builder": builder, "rep": rep, "seed": seed,
         "provider": EVAL_PROVIDER, "model": EVAL_MODEL, "options": dict(LLM_OPTIONS, seed=seed),
         "prompt_tokens_est": est_tokens(prompt["system"] + prompt["user"]), "prompt_eval_count": data.get("prompt_eval_count"),
         "eval_count": data.get("eval_count"), "done_reason": data.get("done_reason"),
@@ -303,6 +303,8 @@ def summarize(records: list[dict]) -> dict:
         out[builder] = {
             "runs": len(recs),
             "fixtures": len({r["fixture"] for r in recs}),
+            # 합성 경보(eval/replay.py) 픽스처 수 — 실제 녹화와 구분해 읽는다
+            "synthetic_fixtures": len({r["fixture"] for r in recs if r.get("synthetic")}),
             "splits": dict(Counter(r["split"] for r in recs)),
             "json_valid_rate": _rate(r["valid"] for r in recs),
             "action_accuracy": _rate(r["action_correct"] for r in recs),
@@ -335,6 +337,7 @@ def summarize(records: list[dict]) -> dict:
 
 _TABLE_ROWS = (
     ("runs", "실행 수"), ("json_valid_rate", "JSON 유효율"),
+    ("synthetic_fixtures", "합성 경보 픽스처 수"),
     ("action_accuracy", "action 정확도(현재 대체 조치)"), ("action_ideal_accuracy", "action 정확도(이상 조치)"),
     ("target_match_rate", "대상 일치율"), ("target_hallucination_rate", "증거에 없는 대상 생성률"),
     ("downgrade_rate", "다운그레이드율"), ("threat_accuracy", "threat_level 정확도"),

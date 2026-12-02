@@ -82,3 +82,20 @@ python -m eval.e2e_score --results ../rca.json --runs ../scenarios/v2/fixtures_d
 - 낮춰진(downgraded) 결과의 최종 조치는 NOTIFY다. 현재 대체 조치가 NOTIFY인 시나리오에서는 정답으로 잡히므로, 대상 지표와 함께 읽는다.
 - Remediation 전달은 기본 꺼짐이다(`REMEDIATION_APPROVAL_ENABLED=false`). 채점은 LLM 판단만 보며 실제 조치 실행과 무관하다.
 - 표본이 작으면(시나리오별 몇 회) 수치는 경향으로만 읽는다.
+
+## 7. 룰 없는 시나리오: 재생 픽스처 (합성 경보)
+
+룰이 없어 경보가 나지 않은 시나리오는 pipeline 컨텍스트도 남지 않아 하네스 입력이 없다. `eval/replay.py`가 실행 기록의
+시각으로 **경보 payload만 합성**하고, 그 시각의 Loki·Prometheus·네트워크 컨텍스트는 pipeline과 같은 수집기로 **실제 조회**해
+`CONTEXT_CAPTURE_DIR` 형식의 컨텍스트 JSON으로 남긴다. 그 뒤는 실제 녹화와 같은 `fixtures pair` 경로다.
+
+```bash
+# aiops 디렉터리. pipeline 과 같은 OBSERVATION_BINDINGS·TARGET_SERVICE_MAP 을 환경변수로 준다 (AIOps PC 기준 주소).
+LOKI_URL=http://localhost:3100 PROMETHEUS_URL=http://localhost:9090 \
+python -m eval.replay --runs ../scenarios/v2/fixtures_data/runs.jsonl --alerts eval/replay_alerts.example.yml --out pipeline/results/context-replay
+cd ../scenarios && python -m v2.fixtures pair --contexts ../aiops/pipeline/results/context-replay --runs v2/fixtures_data/runs.jsonl
+```
+
+- 합성 경보 정의(`replay_alerts.example.yml`)는 시나리오 id → alertname·라벨·annotation.container·창 길이. 라벨은 분리 구성 룰팩 관례(site/source/service/runtime/target)를 따라야 identity가 해소된다. 정답 라벨은 적지 않는다.
+- 컨텍스트와 픽스처에 `synthetic_alert: true`가 남고 파일명에 `synthetic`이 붙는다. 하네스 요약의 "합성 경보 픽스처 수"로 실제 녹화와 구분한다.
+- 합성 픽스처는 **참고용**이다. 경보 이름·시점이 실제 룰과 다를 수 있으므로 튜닝 판정은 실제 녹화와 E2E로 한다. 룰이 생기면 해당 정의를 지우고 실제 녹화로 교체하고, 룰팩이 바뀌면 재녹화한다.
