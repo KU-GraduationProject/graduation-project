@@ -284,5 +284,39 @@ class AllInOneBindingTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("observer_instance=" + json.dumps(observer["instance"]), q)
 
 
+class SplitBindingTest(unittest.IsolatedAsyncioTestCase):
+    """분리 구성 S2-b/S2-d (#128): split_setup이 만든 backend 바인딩이 측정 PC observer.yml의 instance만 읽는다.
+    같은 측정 PC의 브리지 관측점(observer-bridge.yml) 이벤트는 섞이지 않는다."""
+
+    async def test_split_setup_backend_binding_reads_measurement_pc_instance_only(self):
+        sys.path.insert(0, os.path.join(REPO, "tools/split_setup"))
+        import split_setup
+        network = split_setup.observer_network()
+        bridge = split_setup.observer_network(split_setup.OBSERVER_CONFIG.with_name("observer-bridge.yml"))
+        self.assertNotEqual(bridge["observer_instance"], network["observer_instance"])
+        targets = [{"service": s, "name": f"leafy-{s}", "container_id": c * 64}
+                   for s, c in (("backend", "a"), ("frontend", "b"), ("minio", "c"))]
+        bundle = {"site": "fixture-site", "source": "fixture-docker", "leafy_ip": "192.0.2.2",
+                  "targets": targets, "network": network}
+        rows = parse_bindings(json.dumps(split_setup.observation_bindings(bundle)))
+        self.assertEqual([r.identity.service for r in rows if r.network], ["backend"])
+        b = next(r for r in rows if r.network)
+        self.assertEqual(b.network, network)
+        ctx = CorrelationContext.around("backend", ANCHOR, WINDOW, identity=b.identity, binding=b)
+        base = dict(**network, src_container=b.identity.target, dst_container="external", dst_service="unknown",
+                    dst_runtime="unknown")
+        ok = event("backend", "unknown", "2026-10-04T04:58:00.000Z", "S1", dst_port=443, **base)
+        null = event("backend", "unknown", "2026-10-04T04:58:10.000Z", "S2", dst_port=443,
+                     **{**base, "observer_instance": None})
+        via_bridge = event("backend", "unknown", "2026-10-04T04:58:20.000Z", "S3", dst_port=443, **{**base, **bridge})
+        loki = FakeLoki.of(ok, null, via_bridge)
+        nc = await loki.collector().fetch(ctx)
+        self.assertNotIn("scope_unavailable", nc.errors)
+        self.assertEqual([e["connection_id"] for e in nc.events], ["S1"])
+        self.assertEqual(nc.skipped, 2)
+        for q in loki.queries:
+            self.assertIn("observer_instance=" + json.dumps(network["observer_instance"]), q)
+
+
 if __name__ == "__main__":
     unittest.main()

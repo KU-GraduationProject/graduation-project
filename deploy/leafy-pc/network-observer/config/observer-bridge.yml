@@ -1,7 +1,7 @@
 # Network Observer 설정 — leafy-net 브리지 전체 캡처 (S3-a/S3-b, docker-compose.bridge.yml)
 #
 # 기존 observer.yml(backend netns 캡처)과 함께 돈다. 다른 점만 적는다.
-#   - observer.instance = leafy-net-bridge : 이 관측점의 이벤트를 body 에서 구분한다 (기존은 null).
+#   - observer.instance = leafy-net-bridge : 이 관측점의 이벤트를 body 에서 구분한다 (기존 관측점은 observer.yml 의 instance).
 #   - dedup.exclude_services = [backend]   : backend 가 끼는 연결은 backend netns 캡처가 이미 낸다.
 #                                            브리지 쪽은 그 밖의 연결만 낸다 (중복 0, 기존 스트림 불변).
 #   - docker_events = true                 : network connect/disconnect 로 identity 를 즉시 갱신

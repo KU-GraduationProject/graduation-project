@@ -6,7 +6,10 @@
 
 observer:
   name: network-observer
-  instance: null
+  # 관측점 이름표 (#128). 분리 구성 network 룰(S2-b/S2-d)과 AIOps backend 바인딩의 network 범위가 이 값 하나로 맞춰진다.
+  # 비우면 안 된다. 브리지 관측점(observer-bridge.yml: leafy-net-bridge)과 달라야 한다.
+  # 바꾸면: enricher 재기동 -> split_setup.py leafy -> split_setup.py aiops -> generate_v2_split.py --bundle (SPLIT_E2E_RUNBOOK A2-V2)
+  instance: leafy-backend-netns
 
 capture:
   # docker-compose.yml 의 network_mode: container:${LEAFY_BACKEND_CONTAINER} 와 같은 대상

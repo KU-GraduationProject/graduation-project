@@ -17,7 +17,7 @@
   },
   "network": {
     "observer": "network-observer",
-    "observer_instance": null
+    "observer_instance": "leafy-backend-netns"
   },
   "host_postgres": {
     "site": "gc-pc",

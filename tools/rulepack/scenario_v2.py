@@ -75,12 +75,11 @@ def rule(name, expr, ident, description, category="security", hold="0m"):
             "annotations": {"container": ident["target"], "summary": name, "description": description}}
 
 
-def json_fields(stream, strings, numbers=(), nulls=()):
+def json_fields(stream, strings, numbers=()):
     # Validate the entire JSON object and original field types before extracting.
     # Aliases keep attacker-controlled body keys from shadowing trusted labels.
     checks = [f'(eq (printf "%T" (index $o "{k}")) "string")' for k in strings]
     checks += [f'(eq (printf "%T" (index $o "{k}")) "float64")' for k in numbers]
-    checks += [f'(eq (printf "%T" (index $o "{k}")) "<nil>")' for k in nulls]
     valid = (' | label_format v2_valid=`{{ $o := fromJson (__line__) }}'
              '{{ if eq (printf "%T" $o) "map[string]interface {}" }}{{ if and '
              + ' '.join(checks) + ' }}true{{end}}{{end}}` | v2_valid="true"')
@@ -219,11 +218,10 @@ def allinone_network_pipeline(config, event_type="connection"):
     net = config["network"]
     stream = selector({"log_type": "network", "src_service": "backend", "event_type": event_type})
     fields = ("observer", "src_container", "src_service", "event_type", "dst_service", "dst_ip", "connection_id", "protocol")
-    if net["observer_instance"] is None:  # split mode (SPLIT_NETWORK) still counts null-instance events
-        p = json_fields(stream, fields, ("dst_port",), ("observer_instance",))
-    else:  # all-in-one: exact match on the instance from observer.yml, same as the release path
-        p = (json_fields(stream, (fields[0], "observer_instance", *fields[1:]), ("dst_port",))
-             + ' | v2_observer_instance=' + json.dumps(net["observer_instance"]))
+    # Exact match on the configured instance (all-in-one: observer.yml; split: the measurement
+    # PC observer.yml via the bundle), same as the release path. Null instances never count.
+    p = (json_fields(stream, (fields[0], "observer_instance", *fields[1:]), ("dst_port",))
+         + ' | v2_observer_instance=' + json.dumps(net["observer_instance"]))
     return (p + ' | v2_observer=' + json.dumps(net["observer"])
             + ' | v2_src_container=' + json.dumps(config["targets"]["backend"])
             + ' | v2_src_service="backend" | v2_event_type=' + json.dumps(event_type)
@@ -311,7 +309,8 @@ def build_allinone(config, allowlist):
 # streams carry site/service/container_name/runtime (their `source` label is
 # stdout/stderr). Host PostgreSQL logs and exporters carry the host identity.
 SPLIT_SERVICES = ("frontend", "backend", "minio")
-SPLIT_NETWORK = {"observer": "network-observer", "observer_instance": None}
+# observer_instance comes from the measurement PC observer.yml, carried in aiops-bundle.json (#128).
+SPLIT_NETWORK = {"observer": "network-observer"}
 SPLIT_EXPORTERS = {"nginx": {"job": "nginx-exporter"},
                    "postgres": {"job": "postgres-exporter", "database": "leafy"}}
 # security-rules.yml SQLInjectionAttempt pattern; the split variant also accepts the
@@ -344,8 +343,12 @@ def validate_split(config):
     names = [_split_name(n, "target") for n in targets.values()]
     if len(set(names)) != len(names):
         raise ValueError("split target names must be unique")
-    if config["network"] is not None and (config["network"] != SPLIT_NETWORK or "backend" not in targets):
-        raise ValueError("split network requires the zeek observer (null instance) on backend")
+    net = config["network"]
+    if net is not None:
+        if (not isinstance(net, dict) or set(net) != {"observer", "observer_instance"}
+                or net["observer"] != SPLIT_NETWORK["observer"] or "backend" not in targets):
+            raise ValueError("split network requires the zeek observer with an instance on backend")
+        _split_name(net["observer_instance"], "observer_instance")
     pg = config["host_postgres"]
     if pg is not None:
         if not isinstance(pg, dict) or set(pg) != {"site", "source", "target"}:
