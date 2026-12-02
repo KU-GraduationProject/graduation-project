@@ -7,12 +7,15 @@ scenarios-v2 배치 ① 순수 로직 단위 테스트 (Docker/HTTP 불필요).
 """
 
 import ast
+import importlib
+import inspect
 import os
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 SCENARIOS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if SCENARIOS_DIR not in sys.path:
@@ -172,6 +175,38 @@ class TestF1b(unittest.TestCase):
                 p = f1b.plan_allocation(current_ws_bytes=int(frac * limit), strength=name)
                 self.assertGreater(p["extra_bytes"], 0, (frac, name))
                 self.assertTrue(p["valid"], (frac, name))
+
+    def test_watchdog_outlives_allocator(self):
+        # watchdog 상한이 할당기 수명(ramp+hold)보다 짧으면 누수 도중 restart 로 시나리오와 다음
+        # 실행까지 오염된다. 모든 강도·baseline 에서 상한 > 수명.
+        limit = f1b.MEM_LIMIT_BYTES
+        for frac in (0.60, 0.79, 0.93):
+            for name in f1b.STRENGTH_PROFILE:
+                p = f1b.plan_allocation(current_ws_bytes=int(frac * limit), strength=name)
+                life = p["steps"] * p["step_interval"] + p["hold_seconds"]
+                self.assertEqual(f1b.allocator_seconds(p), life, (frac, name))
+                self.assertGreater(f1b.watchdog_seconds(p), life, (frac, name))
+
+    def test_inject_spawns_watchdog_longer_than_allocator(self):
+        # inject 가 기본값으로 띄우는 watchdog timeout 이 실제 계획의 할당기 수명을 넘는지(배선 확인).
+        fake_container = mock.Mock()
+        fake_docker = types.SimpleNamespace(
+            from_env=lambda: types.SimpleNamespace(containers=types.SimpleNamespace(get=lambda n: fake_container)))
+        spawned = {}
+
+        def _spawn(restore_sh, timeout_seconds, tag, work_dir=None):
+            spawned["timeout"] = timeout_seconds
+            return {"tag": tag}
+
+        ws = int(0.79 * f1b.MEM_LIMIT_BYTES)
+        with mock.patch.dict(sys.modules, {"docker": fake_docker}), \
+             mock.patch.object(f1b, "current_working_set", return_value=ws), \
+             mock.patch.object(f1b.supervisor, "spawn_watchdog", side_effect=_spawn):
+            meta = f1b.inject(strength="weak")
+        life = f1b.allocator_seconds(meta["plan"])
+        self.assertGreater(spawned["timeout"], life)
+        self.assertEqual(spawned["timeout"], f1b.watchdog_seconds(meta["plan"]))
+        fake_container.exec_run.assert_called_once()
 
     def test_unknown_strength_rejected(self):
         with self.assertRaises(ValueError):
@@ -607,6 +642,38 @@ class TestRunVariant(unittest.TestCase):
     def test_variant_dry_run(self):
         self.assertEqual(
             v2run.run("f1_b_memory_leak", dry_run=True, variant_id="gradual", seed=1), 0)
+
+    def _run_legacy(self, scenario_id, variant_id, inject):
+        """레거시 inject 경로를 가짜 모듈로 실행하고 inject 가 받은 kwargs 를 돌려준다."""
+        seen = {}
+        def _inject(**kw):
+            seen.update(kw)
+        fake = types.SimpleNamespace(inject=_inject)
+        fake.inject.__signature__ = inspect.signature(inject)
+        real_import = importlib.import_module
+        def _import(name, *a, **k):   # 시나리오 모듈만 가짜로, fixtures 등은 그대로
+            return fake if name == v2run._MODULES[scenario_id] else real_import(name, *a, **k)
+        from v2 import fixtures
+        with mock.patch.object(v2run.importlib, "import_module", side_effect=_import), \
+                mock.patch.object(fixtures, "append_run_record"):
+            rc = v2run.run(scenario_id, dry_run=False, variant_id=variant_id, seed=1)
+        return rc, seen
+
+    def test_legacy_inject_gets_only_accepted_kwargs(self):
+        # s1_a: inject(count, background) — strength 를 넘기면 TypeError (12-01 재녹화 6회 실패)
+        def s1a_inject(count=10, background=None): ...
+        rc, seen = self._run_legacy("s1_a_input_attack", "single-path", s1a_inject)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("strength", seen)
+        inst = variants.generate("s1_a_input_attack", "single-path", 1)
+        self.assertEqual(seen["count"], inst.params["requests"])   # requests 축이 count 로 전달
+
+    def test_legacy_inject_keeps_strength_when_accepted(self):
+        def s1c_inject(strength="medium", attempts=None, background=None): ...
+        rc, seen = self._run_legacy("s1_c_login_bruteforce", "burst", s1c_inject)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["strength"], variants.generate("s1_c_login_bruteforce", "burst", 1).params["strength"])
+        self.assertNotIn("count", seen)
 
 class TestSupervisor(unittest.TestCase):
     def test_watchdog_script_has_cancel_restore_and_logging(self):

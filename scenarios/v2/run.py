@@ -120,10 +120,15 @@ def run(scenario_id: str, dry_run: bool, variant_id: str | None = None,
             status = "ok"
             return 0
 
-        # 변형 파라미터 중 기존 주입기가 받는 축(strength/mode)만 전달. 나머지 축(타이밍 등)은
+        # 변형 파라미터 중 기존 주입기가 실제로 받는 축(strength/mode, requests→count)만 전달.
+        # s1_a 의 inject 는 strength 가 없고 count 를 받는다. 나머지 축(타이밍 등)은
         # 측정 PC 런타임에서 처리한다(VARIANTS 참조).
         if inst is not None and hasattr(mod, "inject"):
-            kw = {k: inst.params[k] for k in ("strength", "mode") if k in inst.params}
+            accepted = inspect.signature(mod.inject).parameters
+            kw = {k: inst.params[k] for k in ("strength", "mode")
+                  if k in inst.params and k in accepted}
+            if "count" in accepted and "requests" in inst.params:
+                kw["count"] = inst.params["requests"]
             mod.inject(**kw)
         else:
             mod.main()
