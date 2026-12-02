@@ -21,7 +21,8 @@ from identity import ObservationIdentity  # noqa: E402
 from prompt.builder_v2 import PromptBuilderV2  # noqa: E402
 from schemas.actions import ACTION_TYPES  # noqa: E402
 from schemas.llm_output import output_schema, parse_analysis  # noqa: E402
-from schemas.remediation_plan import PlanError, build_proposal  # noqa: E402
+from schemas.remediation_plan import PlanError, build_egress_proposal, build_proposal  # noqa: E402
+from main import Alert, AlertLabel  # noqa: E402
 
 T0 = 1795996800.0   # 2026-11-30T00:00:00Z
 
@@ -195,6 +196,45 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(PlanError) as ctx:
             build_proposal(alert, r, ident("frontend"), "resolved")
         self.assertEqual(str(ctx.exception), "unsupported_forward_action")
+
+
+
+class EgressProposalTest(unittest.TestCase):
+    """검증된 BLOCK_EGRESS 권장만 수동 승인 제안이 된다 (#89). flow_id 는 사건 fingerprint."""
+    LABELS = {"v2_dst_ip": "203.0.113.7", "v2_dst_port": "4444", "v2_protocol": "tcp"}
+    TUPLE = {"destination_ip": "203.0.113.7", "destination_port": 4444, "protocol": "tcp"}
+
+    def setUp(self):
+        self.p = build(ident("backend"), (), self.LABELS)
+        self.alert = Alert(status="firing", startsAt="2026-11-30T00:00:00Z", fingerprint="fp-egress-1",
+                           labels=AlertLabel(alertname="V2RepeatedExternalConnections", **self.LABELS))
+
+    def recommended(self, **kw):
+        return parse(self.p, answer("BLOCK_EGRESS", dict(self.TUPLE), evidence=("A1",), target="leafy-backend", **kw))
+
+    def test_validated_recommendation_becomes_bound_manual_proposal(self):
+        proposal = build_egress_proposal(self.alert, self.recommended(), ident("backend"), "resolved")
+        parameters = {**self.TUPLE, "flow_id": "fp-egress-1"}
+        self.assertEqual(proposal["plan"]["action_type"], "BLOCK_EGRESS")
+        self.assertEqual(proposal["plan"]["targets"], ["leafy-backend"])
+        self.assertEqual(proposal["plan"]["parameters"], parameters)
+        self.assertEqual(proposal["analysis"]["action_parameters"], parameters)
+        self.assertEqual(proposal["plan"]["incident"]["fingerprint"], "fp-egress-1")
+
+    def test_rejections(self):
+        cases = {
+            "egress_recommendation_required": (parse(self.p, answer("REVOKE_SESSION", {}, target="leafy-backend")), self.alert, ident("backend")),
+            "low_confidence": (self.recommended(confidence=0.7), self.alert, ident("backend")),
+            "observation_identity_not_verified": (self.recommended(), self.alert, None),
+            "unsupported_action_runtime": (self.recommended(), self.alert, ident("backend", runtime="host")),
+            "egress_destination_must_match_current_alert": (self.recommended(), self.alert.model_copy(update={
+                "labels": AlertLabel(alertname="V2RepeatedExternalConnections", **{**self.LABELS, "v2_dst_port": "4445"})}),
+                ident("backend")),
+        }
+        for reason, (result, alert, identity) in cases.items():
+            with self.subTest(reason), self.assertRaises(PlanError) as ctx:
+                build_egress_proposal(alert, result, identity, "resolved" if identity else "unresolved")
+            self.assertEqual(str(ctx.exception), reason)
 
 
 if __name__ == "__main__":

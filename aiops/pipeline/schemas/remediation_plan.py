@@ -140,3 +140,47 @@ def build_proposal(alert, result, identity, identity_status, min_confidence=0.8)
     wire = {"version": 1, "action_type": action, "targets": [canonical["target"]],
             "parameters": parameters, "identity": canonical, "incident": incident}
     return {"analysis": analysis, "plan": wire}
+
+
+EGRESS_TUPLE = ("destination_ip", "destination_port", "protocol")
+
+
+def build_egress_proposal(alert, result, identity, identity_status, min_confidence=0.8):
+    """검증을 통과한 BLOCK_EGRESS 권장(#109) -> 수동 승인 제안 하나.
+
+    목적지 tuple 은 schemas/recommend 가 이미 경보 라벨 후보·근거 인용·관측 target 으로 검증했다.
+    여기서는 그 값을 현재 경보 라벨과 한 번 더 맞추고, flow_id 를 사건 fingerprint 로 채운다
+    (Controller executor/egress.validate_observation 과 같은 규칙). 정답 IP·시나리오 ID 는 쓰지 않는다.
+    """
+    if not math.isfinite(min_confidence) or not .8 <= min_confidence <= 1:
+        raise PlanError("invalid_proposal_confidence_setting")
+    if result.analysis_status != "valid" or result.recommended_action != "BLOCK_EGRESS":
+        raise PlanError("egress_recommendation_required")
+    canonical, incident = _incident(alert, identity, identity_status)
+    step = result.model_dump()
+    if _raw_errors(step):
+        raise PlanError("invalid_analysis")
+    if step["confidence"] < min_confidence:
+        raise PlanError("low_confidence")
+    if not step["evidence"]:
+        raise PlanError("analysis_evidence_required")
+    if canonical["runtime"] != "container":
+        raise PlanError("unsupported_action_runtime")
+    recommended = step["action_parameters"]
+    if not isinstance(recommended, dict) or set(recommended) != set(EGRESS_TUPLE):
+        raise PlanError("invalid_action_parameters")
+    labels = alert.labels.model_dump()
+    observed = {k: labels.get("v2_" + k, labels.get(k)) for k in ("dst_ip", "dst_port", "protocol")}
+    if (observed["dst_ip"] != recommended["destination_ip"]
+            or str(observed["dst_port"]) != str(recommended["destination_port"])
+            or observed["protocol"] != recommended["protocol"]):
+        raise PlanError("egress_destination_must_match_current_alert")
+    parameters = {k: recommended[k] for k in EGRESS_TUPLE}
+    parameters["flow_id"] = incident["fingerprint"]
+    analysis = {k: step[k] for k in REQUIRED_FIELDS}
+    analysis.update(action_type="BLOCK_EGRESS", action_targets=[canonical["target"]],
+                    action_parameters=parameters, analysis_status="valid",
+                    action_description="manual review required")
+    wire = {"version": 1, "action_type": "BLOCK_EGRESS", "targets": [canonical["target"]],
+            "parameters": parameters, "identity": canonical, "incident": incident}
+    return {"analysis": analysis, "plan": wire}

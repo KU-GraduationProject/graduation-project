@@ -76,6 +76,11 @@ MinIO 앱 계정, 호스트 워커, 비공개 대상 설정)가 없어 실행할
   실패하면 `NOTIFY` + `recommendation_reason`. 프롬프트에 없는 증거 ID 인용은 분석 무효다.
 - 평가: `eval/harness.score`의 이상 조치 정확도는 `recommended_action`이 있으면 그것으로 채점한다.
 - 후속: #89 활성화가 끝나면 준비된 조치부터 실행 제안(`build_proposal`)으로 다시 연결한다.
+- BLOCK_EGRESS 연결(#89): `REMEDIATION_APPROVAL_ENABLED=true`와 `REMEDIATION_EGRESS_PROPOSAL_ENABLED=true`이면
+  `recommended_action=BLOCK_EGRESS` 결과를 `schemas/remediation_plan.build_egress_proposal`이 수동 승인 제안으로 만든다.
+  LLM 출력·프롬프트·위 검증은 그대로이고, 결과 기록의 `action_type`도 NOTIFY로 남는다.
+  목적지 tuple을 현재 경보 라벨과 다시 맞추고 `flow_id`는 사건 fingerprint로 채운다.
+  `REMEDIATION_AUTO_EXECUTE_ENABLED`가 켜져 있어도 항상 `propose_manual_action`이다. 나머지 2차 조치는 권장 전용이다.
 
 ## 5. 맞지 않던 곳 (조사 시점)
 

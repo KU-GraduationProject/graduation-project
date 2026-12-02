@@ -24,6 +24,26 @@
 목적지를 회전시키는 평가에서는 룰 생성·Pipeline 정책 해석·egress 실행기가 **같은 현재 정책**을
 읽도록 준비해야 한다. 한쪽만 주소를 바꾸면 정책 불일치이며 LLM 성능 검증으로 해석하면 안 된다.
 
+## Pipeline에서 승인 요청까지 (#89)
+
+LLM은 `V2RepeatedExternalConnections` 같은 backend 경보에서 BLOCK_EGRESS를 **권장**만 한다(#109, 경보 라벨
+`v2_dst_ip`·`v2_dst_port`·`v2_protocol`이 후보). `REMEDIATION_EGRESS_PROPOSAL_ENABLED=true`이면 Pipeline이 검증된 권장을
+`propose_manual_action`으로 Controller에 보내고, Controller가 Slack 승인을 요청한다. 자동 실행 플래그와 무관하게 사람 승인이 필요하다.
+Pipeline은 tuple을 현재 경보 라벨과 다시 맞추고 `flow_id`에 사건 fingerprint를 넣는다. 값이 다르면 제안하지 않고 알림으로 남긴다.
+
+실제 차단까지 필요한 운영 설정(모두 기본 꺼짐, 하나라도 없으면 fail closed):
+
+| 위치 | 설정 |
+|---|---|
+| Pipeline | `REMEDIATION_APPROVAL_ENABLED=true`, `REMEDIATION_EGRESS_PROPOSAL_ENABLED=true` |
+| Controller | 분리 구성은 `REMEDIATION_REMOTE_MANAGED_ENABLED=true`, target binding `container.actions`에 `BLOCK_EGRESS`·`UNBLOCK_EGRESS` |
+| Agent(gc-pc) | 같은 target의 허용 action, `REMEDIATION_EGRESS_CONFIG_PATH`(예제 `aiops/policy/remediation_egress.example.yml`), 사전 빌드한 `Dockerfile.egress-helper` image ID, 룰팩과 같은 실행의 allowlist |
+
+Leafy 앱 쪽 변경(#110 관리 API·nginx include·MinIO 계정)은 이 조치에 필요하지 않다. 차단은 backend 컨테이너의
+network namespace에서 일어나므로, backend가 평소 부르는 외부 API 목적지가 allowlist에 있어야 차단 대상에서 빠진다.
+회귀: `aiops/remediation/tests/test_pipeline_to_agent_e2e.py`의 `PipelineEgressProposalTests`(실제 Pipeline·Controller·Agent HTTP,
+native 실행기는 대역)와 `aiops/pipeline/tests/test_recommend.py`의 `EgressProposalTest`.
+
 ## 커널 실행 범위
 
 이미 로컬에 존재하는 digest-pinned helper image에서 `/sbin/iptables`를 실행한다.

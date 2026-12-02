@@ -1031,14 +1031,16 @@ async def forward_to_remediation(alert: Alert, result: LLMAnalysisResult,
         raw_alert["labels"].update({k: observation[k] for k in ("site", "service", "source", "runtime", "target")})
 
     if settings.remediation_approval_enabled:
-        from schemas.remediation_plan import build_proposal, PlanError
+        from schemas.remediation_plan import build_egress_proposal, build_proposal, PlanError
+        # 2차 조치는 권장 전용이다. BLOCK_EGRESS 만 명시 opt-in 시 수동 승인 제안으로 보낸다.
+        egress = settings.remediation_egress_proposal_enabled and result.recommended_action == "BLOCK_EGRESS"
         try:
-            proposal = build_proposal(alert, result, identity, identity_status,
-                                      settings.remediation_proposal_min_confidence)
+            proposal = (build_egress_proposal if egress else build_proposal)(
+                alert, result, identity, identity_status, settings.remediation_proposal_min_confidence)
         except PlanError as exc:
             status["proposal_reason"] = str(exc)
         else:
-            auto = settings.remediation_auto_execute_enabled
+            auto = settings.remediation_auto_execute_enabled and not egress
             payload = ({"operation": "propose_rca_action", "alert": raw_alert, **proposal} if auto else
                        {"operation": "propose_manual_action", "force_manual": True, "alert": raw_alert, **proposal})
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
