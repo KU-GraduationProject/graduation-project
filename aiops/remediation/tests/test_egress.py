@@ -9,7 +9,7 @@ import unittest
 
 import yaml
 
-from executor.egress import EgressExecutor, validate_observation, validate_parameters
+from executor.egress import IPTABLES_PATH, EgressExecutor, validate_observation, validate_parameters
 from executor.managed import ExecutionJournal, check_record
 import store
 
@@ -118,7 +118,7 @@ class EgressTests(unittest.TestCase):
             self.assertEqual(opts["cap_add"], ["NET_ADMIN"])
             self.assertFalse(opts["privileged"])
             self.assertTrue(opts["read_only"])
-            self.assertEqual(opts["entrypoint"], ["/sbin/iptables"])
+            self.assertEqual(opts["entrypoint"], [IPTABLES_PATH])
 
     def test_rotated_observed_addresses_do_not_encode_scenario_ground_truth(self):
         for i, address in enumerate(("198.51.100.17", "203.0.113.49", "192.0.2.81")):
@@ -202,6 +202,18 @@ class EgressTests(unittest.TestCase):
         with self.assertRaises(ValueError): validate_parameters("UNBLOCK_EGRESS", {"parent_id": None})
         for address in ("127.0.0.1", "169.254.1.1", "0.0.0.0", "255.255.255.255", "::1", "198.51.100.17/24"):
             with self.subTest(address=address), self.assertRaises(ValueError): validate_parameters("BLOCK_EGRESS", flow(address))
+
+
+class EgressHelperImageContractTests(unittest.TestCase):
+    """#125: the helper image and the executor must name one iptables path."""
+
+    def test_dockerfile_checks_and_runs_executor_iptables_path(self):
+        text = (Path(__file__).resolve().parents[1] / "Dockerfile.egress-helper").read_text()
+        self.assertTrue(IPTABLES_PATH.startswith("/"))
+        self.assertIn("test -x " + IPTABLES_PATH, text)          # build fails if missing
+        entry = [l for l in text.splitlines() if l.startswith("ENTRYPOINT")]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(json.loads(entry[0][len("ENTRYPOINT"):]), [IPTABLES_PATH])
 
 
 if __name__ == "__main__": unittest.main()

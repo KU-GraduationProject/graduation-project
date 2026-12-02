@@ -23,6 +23,9 @@ from executor.managed import ExecutionJournal, check_record, digest, seal_plan, 
 
 ACTIONS = {"BLOCK_EGRESS", "UNBLOCK_EGRESS"}
 RECOVERY_MAP = {"BLOCK_EGRESS": "UNBLOCK_EGRESS"}
+# Absolute path, no PATH lookup. Must match the `RUN test -x` check and
+# ENTRYPOINT in Dockerfile.egress-helper (alpine 3.19+ ships only /usr/sbin).
+IPTABLES_PATH = "/usr/sbin/iptables"
 _LOCK = threading.RLock()
 
 
@@ -240,7 +243,7 @@ class EgressExecutor:
         # IDs are operator pinned; fixed argv has no shell, host PID/net, mounts,
         # credentials, arbitrary image or user-controlled Docker options.
         helper = self.client.containers.create(c["helper_image_id"], command=args,
-            entrypoint=["/sbin/iptables"], network_mode="container:" + rule["container_id"],
+            entrypoint=[IPTABLES_PATH], network_mode="container:" + rule["container_id"],
             cap_drop=["ALL"], cap_add=["NET_ADMIN"], privileged=False,
             read_only=True, user="0:0", security_opt=["no-new-privileges:true"],
             volumes={"leafy-egress-locks": {"bind": "/run", "mode": "rw"}},
