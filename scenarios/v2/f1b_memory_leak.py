@@ -48,7 +48,7 @@ SHM_FILE = "/dev/shm/f1b_leak"
 OOM_GUARD_FRACTION = 0.94    # OOM 안전 가드(상한 + 증가 중 자가 감시). 룰과 무관.
 ASSUMED_BASELINE_FRACTION = 0.79  # 읽기 실패 시 폴백(기준선 0.76~0.82 중앙값)
 
-DEFAULT_MAX_SECONDS = 600    # watchdog 자동 복구 상한(세션이 멈춰도 복구)
+WATCHDOG_MARGIN_SECONDS = 120  # watchdog 상한 = 할당기 수명 + 이 여유. 할당기가 스스로 해제한 뒤에만 복구한다
 BACKGROUND_DEFAULT = False   # F1-b 는 배경 트래픽 기본 OFF
 
 # 강도 = 누수 속도(MiB/분) × 지속(분). 근거는 실제 누수 패턴(서서히/중간/빠름)이다.
@@ -119,6 +119,16 @@ def plan_allocation(limit_bytes: int = MEM_LIMIT_BYTES,
         "oom_guard_fraction": oom_guard_fraction,
         "resulting_fraction": resulting_fraction, "valid": valid,
     }
+
+
+def allocator_seconds(plan: dict) -> int:
+    """할당기 수명(초) = ramp(steps × step_interval) + hold. 가드에 닿으면 이보다 일찍 끝난다."""
+    return plan["steps"] * plan["step_interval"] + plan["hold_seconds"]
+
+
+def watchdog_seconds(plan: dict, margin: int = WATCHDOG_MARGIN_SECONDS) -> int:
+    """watchdog 자동 복구 상한. 할당기 수명보다 짧으면 누수 도중에 restart 해 버리므로 수명 + 여유로 둔다."""
+    return allocator_seconds(plan) + margin
 
 
 def _shq(s: str) -> str:
@@ -237,7 +247,7 @@ def watchdog_restore_sh(container_name: str = BACKEND_CONTAINER) -> str:
 
 
 def inject(container_name: str = BACKEND_CONTAINER, strength: str = DEFAULT_STRENGTH,
-           max_seconds: int = DEFAULT_MAX_SECONDS, work_dir: str | None = None,
+           max_seconds: int | None = None, work_dir: str | None = None,
            background: bool | None = None, traffic_gen_path: str | None = None,
            traffic_target: str | None = None):
     import docker
@@ -250,6 +260,8 @@ def inject(container_name: str = BACKEND_CONTAINER, strength: str = DEFAULT_STRE
     print(f"[F1-b] plan={plan}", flush=True)
     if not plan["valid"]:
         raise SystemExit(f"[F1-b] 안전 설계 실패(valid=False) — 주입 중단. plan={plan}")
+    if max_seconds is None:
+        max_seconds = watchdog_seconds(plan)
 
     wd = supervisor.spawn_watchdog(watchdog_restore_sh(container_name), max_seconds,
                                    tag="f1b", work_dir=work_dir)
@@ -290,7 +302,7 @@ def dry_run() -> dict:
         "plan": plan,
         "python_allocator_preview": _allocator_py(plan)[:80] + "...",
         "sh_allocator_preview": _allocator_sh(plan)[:80] + "...",
-        "watchdog_max_seconds": DEFAULT_MAX_SECONDS,
+        "watchdog_max_seconds": watchdog_seconds(plan),
         "background_default": BACKGROUND_DEFAULT,
         "env": ["V2_WORK_DIR", "V2_TRAFFIC_GEN"],
     }
