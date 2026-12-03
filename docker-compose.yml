@@ -444,6 +444,9 @@ services:
       REMEDIATION_API_KEY: ${REMEDIATION_API_KEY:-}
       # P3: Loki 규칙과 같은 Allowlist 정책을 LLM Network Context 가 읽어 일관성 유지
       ALLOWLIST_PATH: /app/config/allowlist.yml
+      # #123: Controller 와 같은 target bindings 를 읽어 대상별 실행 가능 조치만 LLM 후보로 준다.
+      # REMEDIATION_TARGET_BINDINGS_LOCAL_PATH 를 설정한 경우에만 켜진다 (비우면 제한 없음).
+      REMEDIATION_TARGET_BINDINGS_PATH: ${REMEDIATION_TARGET_BINDINGS_LOCAL_PATH:+/app/config/remediation_targets.yml}
     ports:
       - "8000:8000"
     volumes:
@@ -451,6 +454,7 @@ services:
       - ./aiops/pipeline/results:/app/results
       # P3: 단일 정책 소스(읽기 전용). rulegen 이 같은 파일로 Loki 규칙을 만든다.
       - ./aiops/policy/allowlist.yml:/app/config/allowlist.yml:ro
+      - ${REMEDIATION_TARGET_BINDINGS_LOCAL_PATH:-./aiops/policy/remediation_targets.yml}:/app/config/remediation_targets.yml:ro
     networks:
       - mgmt-net
     depends_on:

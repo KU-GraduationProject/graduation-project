@@ -176,8 +176,8 @@ class ArmTest(unittest.TestCase):
     def setUp(self):
         self.fixtures = harness.select(harness.load_fixtures(FIXTURES))
 
-    def run_arm(self, arm):
-        return harness.run(self.fixtures, builders=("v2",), reps=2, chat=fake_chat, arm=arm)
+    def run_arm(self, arm, bindings=None):
+        return harness.run(self.fixtures, builders=("v2",), reps=2, chat=fake_chat, arm=arm, bindings=bindings)
 
     def control(self, records):
         return [r for r in records if r["is_control"] and r["valid"]]
@@ -228,6 +228,25 @@ class ArmTest(unittest.TestCase):
             self.assertEqual(harness.main(["--fixtures", FIXTURES, "--reps", "1", "--arm", "none", "--out", d]), 0)
             with open(os.path.join(d, "runs.jsonl"), encoding="utf-8") as fh:
                 self.assertTrue(all(json.loads(line)["arm"] == "none" for line in fh))
+
+
+    def test_bindings_arm_downgrades_actions_the_bindings_do_not_allow(self):
+        # 바인딩 파일은 있지만 테스트 픽스처의 대상은 어디에도 묶여 있지 않다 → Docker 조치 전부 실행 불가 (fail closed).
+        records, summary = self.run_arm("bindings", bindings={})
+        self.assertTrue(all(r["arm"] == "bindings" and r["allowed_actions"] == ["NONE", "NOTIFY"] for r in records))
+        self.assertIn("cannot be executed on this target", records[0]["prompt"]["system"])
+        self.assertNotIn("ESCALATION RULES", records[0]["prompt"]["system"])   # bindings = 상한 + 바인딩, 지침 없음
+        for r in self.control(records):
+            self.assertEqual((r["result"]["action_type"], r["result"]["proposed_action"], r["result"]["cap_reason"]),
+                             ("NOTIFY", "RESTART", "action_not_executable:RESTART"))
+        downgraded = [r for r in records if r["valid"] and r["result"]["cap_reason"]]
+        self.assertTrue(downgraded)
+        self.assertEqual(summary["v2"]["cap_by_reason"], {"action_not_executable:RESTART": len(downgraded)})
+
+    def test_other_arms_ignore_bindings(self):
+        records, _ = self.run_arm("both", bindings={})
+        self.assertTrue(all(r["allowed_actions"] is None for r in records))
+        self.assertNotIn("cannot be executed on this target", records[0]["prompt"]["system"])
 
 
 class ScoreTest(unittest.TestCase):

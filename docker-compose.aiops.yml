@@ -181,12 +181,16 @@ services:
       # alert annotation의 대상 이름 -> canonical service. Leafy가 다른 PC에 있어 로컬 Docker로 해석할 수 없다.
       # db는 Windows 호스트 PostgreSQL 17 (runtime=host). Loki의 {service="db", runtime="host"}와 같은 identity
       TARGET_SERVICE_MAP: "leafy-frontend=frontend,leafy-backend=backend,leafy-minio=minio,leafy-db=db:host"
+      # #123: Controller 와 같은 target bindings 를 읽어 대상별 실행 가능 조치만 LLM 후보로 준다.
+      # REMEDIATION_TARGET_BINDINGS_LOCAL_PATH 를 설정한 경우에만 켜진다 (비우면 제한 없음).
+      REMEDIATION_TARGET_BINDINGS_PATH: ${REMEDIATION_TARGET_BINDINGS_LOCAL_PATH:+/app/config/remediation_targets.yml}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
       # AIOps PC 로컬 Docker. /metrics의 container_name_info는 AIOps 컨테이너만 담는다 (Leafy 아님).
       - /var/run/docker.sock:/var/run/docker.sock
       - ./aiops/pipeline/results:/app/results
+      - ${REMEDIATION_TARGET_BINDINGS_LOCAL_PATH:-./aiops/policy/remediation_targets.yml}:/app/config/remediation_targets.yml:ro
     networks:
       - aiops-net
     depends_on:

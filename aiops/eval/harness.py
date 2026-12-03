@@ -17,6 +17,7 @@ eval 로 본다. eval 은 기본 실행에서 빠지고 --include-eval 일 때�
 
 조치 상한 비교(#122): --arm 으로 ESCALATION RULES 지침(prompt)과 파서 상한(cap)을 따로 켠다.
   none = 둘 다 없음(기준선) | prompt = 지침만 | cap = 상한만(pipeline 기본값) | both = 둘 다
+  bindings = 상한 + 대상 바인딩 허용 조치(#123, --target-bindings 필요) = 바인딩 파일을 준 pipeline 동작
 같은 픽스처에 네 arm 을 돌려 "지침이 모델 판단을 바꿨는지" 와 "상한이 얼마나 받쳐 주는지" 를 분리해 본다.
 
 픽스처 observations 키 (fixtures.capture_on_alert 가 저장할 내용):
@@ -63,11 +64,12 @@ from correlation import to_instant  # noqa: E402
 from identity import FIELDS as IDENTITY_KEYS, UNKNOWN, ObservationIdentity  # noqa: E402
 from prompt.builder import make_builder  # noqa: E402
 from prompt.builder_v2 import est_tokens  # noqa: E402
+from schemas.executable import load_bindings  # noqa: E402
 from schemas.llm_output import LLMAnalysisResult, output_schema, parse_analysis  # noqa: E402
 from v2 import registry, variants  # noqa: E402
 
 BUILDERS = ("legacy", "v2")
-ARMS = ("none", "prompt", "cap", "both")
+ARMS = ("none", "prompt", "cap", "both", "bindings")   # bindings = cap + 대상 바인딩 허용 조치(#123)
 CONTROL_PREFIX = "c_"   # 대조 시나리오 (registry id 규칙)
 # 조치 강도 순위: 과잉/과소 대응 판정용. 같은 순위끼리(PAUSE/ISOLATE)는 오답이지만 과잉·과소는 아니다.
 ACTION_RANK = {"NONE": 0, "NOTIFY": 1, "THROTTLE": 2, "LOCK_ACCOUNT": 2, "KILL_SESSIONS": 2,
@@ -124,7 +126,9 @@ def build_inputs(fx: dict) -> dict:
             skipped=net.get("skipped", 0), truncated=net.get("truncated", False))
     lq = obs.get("log_query")
     # 관측 identity 가 있는 픽스처만 2차 조치 후보가 생긴다 (#109). 예전 픽스처는 1차 조치만 비교된다.
-    ident = obs.get("identity")
+    # identity 가 없는 예전 픽스처는 경보 라벨(site·service·runtime·target·source)로 보충한다 — Controller 가 대조하는
+    # 다섯 필드가 라벨에 그대로 있고, 바인딩 허용 조치(#123)는 이 다섯 값으로만 찾는다.
+    ident = obs.get("identity") or {k: v for k, v in (alert.get("labels") or {}).items() if k in IDENTITY_KEYS}
     identity = (ObservationIdentity(**{k: v for k, v in ident.items() if k in IDENTITY_KEYS and v != UNKNOWN})
                 if ident else None)
     return {
@@ -163,7 +167,7 @@ def chat_request(prompt: dict, seed: int) -> dict:
         "messages": [{"role": "system", "content": prompt["system"]},
                      {"role": "user", "content": prompt["user"]}],
         "format": output_schema(prompt.get("evidence_ids"), prompt.get("target_values"),
-                                prompt.get("action_candidates")),
+                                prompt.get("action_candidates"), prompt.get("allowed_actions")),
         "stream": False,
         "options": dict(LLM_OPTIONS, seed=seed),
     }
@@ -199,11 +203,13 @@ def run_one(fx: dict, builder: str, prompt: dict, rep: int, seed_base: int, chat
                                 target_values=prompt.get("target_values"),
                                 action_candidates=prompt.get("action_candidates"),
                                 evidence_profile=prompt.get("evidence_profile"),
-                                escalation=arm in ("cap", "both"))
+                                escalation=arm in ("cap", "both", "bindings"),
+                                allowed_actions=prompt.get("allowed_actions"))
     record = {
         "fixture": fx["_file"], "scenario_id": fx["scenario_id"], "variant_id": fx.get("variant_id"),
         "split": fx["_split"], "synthetic": bool(fx.get("synthetic_alert")), "builder": builder, "arm": arm,
         "rep": rep, "seed": seed, "evidence_profile": prompt.get("evidence_profile"),
+        "allowed_actions": prompt.get("allowed_actions"),
         "provider": EVAL_PROVIDER, "model": EVAL_MODEL, "options": dict(LLM_OPTIONS, seed=seed),
         "prompt_tokens_est": est_tokens(prompt["system"] + prompt["user"]), "prompt_eval_count": data.get("prompt_eval_count"),
         "eval_count": data.get("eval_count"), "done_reason": data.get("done_reason"),
@@ -274,7 +280,7 @@ def score(record: dict) -> dict:
 
 
 def run(fixtures: list[dict], builders=("v2",), reps: int = 5, seed_base: int = 1000, chat=None,
-        out_dir: str | None = None, arm: str = "cap") -> tuple[list[dict], dict]:
+        out_dir: str | None = None, arm: str = "cap", bindings: dict | None = None) -> tuple[list[dict], dict]:
     if chat is None:
         chat = ollama_chat(settings.ollama_url)
     records = []
@@ -283,8 +289,10 @@ def run(fixtures: list[dict], builders=("v2",), reps: int = 5, seed_base: int = 
         for builder in builders:
             if builder == "v2":
                 inputs["escalation_rules"] = arm in ("prompt", "both")
+                inputs["bindings"] = bindings if arm == "bindings" else None
             else:
                 inputs.pop("escalation_rules", None)   # legacy 프롬프트에는 지침 절이 없다
+                inputs.pop("bindings", None)
             prompt = make_builder(builder).build(**inputs)
             for rep in range(reps):
                 records.append(run_one(fx, builder, prompt, rep, seed_base, chat, arm))
@@ -418,7 +426,10 @@ def main(argv=None) -> int:
     ap.add_argument("--seed-base", type=int, default=1000)
     ap.add_argument("--include-eval", action="store_true", help="평가 분할 픽스처도 포함")
     ap.add_argument("--arm", choices=ARMS, default="cap",
-                    help="조치 상한 비교: none(기준선) | prompt(지침만) | cap(상한만, 기본 = pipeline 동작) | both(둘 다)")
+                    help="조치 상한 비교: none(기준선) | prompt(지침만) | cap(상한만, 기본 = pipeline 동작) | both(둘 다) | "
+                         "bindings(상한 + 대상 바인딩 허용 조치, --target-bindings 필요)")
+    ap.add_argument("--target-bindings", default=None,
+                    help="Controller target bindings 파일(JSON/YAML). arm=bindings 일 때 대상별 허용 조치의 출처")
     ap.add_argument("--ollama-url", default=os.getenv("OLLAMA_URL", "http://localhost:11434"))
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)
@@ -428,9 +439,16 @@ def main(argv=None) -> int:
         print("선택된 픽스처가 없다", file=sys.stderr)
         return 1
     builders = BUILDERS if args.builder == "both" else (args.builder,)
+    bindings = None
+    if args.arm == "bindings":
+        if not args.target_bindings:
+            print("--arm bindings 에는 --target-bindings 가 필요하다", file=sys.stderr)
+            return 1
+        bindings = load_bindings(args.target_bindings)
     out = args.out or os.path.join(_HERE, "results",
                                    "harness_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-    _, summary = run(fixtures, builders, args.reps, args.seed_base, ollama_chat(args.ollama_url), out, args.arm)
+    _, summary = run(fixtures, builders, args.reps, args.seed_base, ollama_chat(args.ollama_url), out, args.arm,
+                     bindings)
     print(render_table(summary))
     print(f"결과: {out}")
     return 0

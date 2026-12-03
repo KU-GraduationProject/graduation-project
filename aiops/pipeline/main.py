@@ -33,6 +33,7 @@ from identity import parse_bindings, resolve_identity, dedup_key
 from prompt.builder import make_builder
 from prompt.log_line import render_log_line
 from schemas.actions import ACTION_TYPES
+from schemas.executable import load_bindings
 from schemas.llm_output import LLMAnalysisResult, output_schema, parse_analysis
 from security.service_auth import build_headers as build_service_auth_headers
 from config import settings
@@ -114,6 +115,8 @@ prompt_builder    = make_builder(settings.prompt_builder)
 # 원격 배포: alert 대상 이름 -> canonical service (로컬 Docker에 Leafy 컨테이너가 없다)
 _target_map       = parse_target_map(settings.target_service_map)
 _observation_bindings = parse_bindings(settings.observation_bindings)
+# 대상별 실행 가능 1차 조치(#123): Controller 와 같은 target bindings 파일. 경로가 비면 제한 없음.
+_target_bindings = load_bindings(settings.target_bindings_path)
 
 _SERVICE_PREFIXES = ["leafy-", "aiops-", "graduation-project-"]
 
@@ -339,7 +342,7 @@ async def analyze_alerts(alerts: list[Alert], received_at: datetime | None = Non
                 prompt = prompt_builder.build(
                     alert=alert, metrics=metrics, logs=logs, container_name=identity.target,
                     network=network, identity=identity, evidence_sources=evidence_sources,
-                    rule=rule, received_at=received_at, log_meta=log_meta)
+                    rule=rule, received_at=received_at, log_meta=log_meta, bindings=_target_bindings)
                 if prompt.get("truncated"):
                     logger.warning(f"[Pipeline] 프롬프트 섹션 잘림: {prompt.get('sections')}")
                 async with _llm_semaphore:
@@ -942,7 +945,8 @@ async def call_llm(prompt: dict) -> LLMAnalysisResult:
     target_values = prompt.get("target_values")  # legacy 프롬프트는 대상 후보가 없다 (None)
     action_candidates = prompt.get("action_candidates")  # 2차 조치 후보 (v2 만, #109)
     evidence_profile = prompt.get("evidence_profile")    # 조치 상한용 관측 신호 (v2 만, #122)
-    fmt = output_schema(evidence_ids, target_values, action_candidates)
+    allowed_actions = prompt.get("allowed_actions")      # 대상별 실행 가능 1차 조치 (v2 + 바인딩 파일, #123)
+    fmt = output_schema(evidence_ids, target_values, action_candidates, allowed_actions)
     last_raw: str | None = None
     result = LLMAnalysisResult.invalid(["llm_call_failed"])
 
@@ -959,7 +963,7 @@ async def call_llm(prompt: dict) -> LLMAnalysisResult:
                 done_reason=data.get("done_reason"), prompt_eval_count=data.get("prompt_eval_count"),
                 num_ctx=settings.llm_num_ctx, num_predict=settings.llm_num_predict,
                 target_values=target_values, action_candidates=action_candidates,
-                evidence_profile=evidence_profile,
+                evidence_profile=evidence_profile, allowed_actions=allowed_actions,
             )
             if result.analysis_status == "valid":
                 if result.cap_reason:

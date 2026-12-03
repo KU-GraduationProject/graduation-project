@@ -30,6 +30,8 @@ from datetime import datetime, timezone
 from correlation import to_instant
 from prompt.log_line import account_values, is_priority, path_values, pattern_key, render_compact
 from prompt.network_section import build_network_section_v2
+from schemas.executable import allowed_actions
+from schemas.targets import candidates
 from schemas.actions import (ACCOUNT_ID_PATTERN, ACCOUNT_TARGET_PREFIX, ACTION_PARAMETERS, ACTION_TYPES,
                              INCIDENT_CLASSES, NO_TARGET_ACTIONS, RATE_LIMIT_BURSTS, RECOMMEND_SCOPE,
                              ROUTE_PATTERN, TARGET_NAME_PATTERN, THREAT_LEVELS)
@@ -44,14 +46,40 @@ CHARS_PER_TOKEN = 3          # 보수적 추정 (로그·숫자는 영어 산문
 MAX_SERIES_PER_METRIC = 2
 REPS_PER_PATTERN = 2
 
-SYSTEM_PROMPT_V2 = f"""You are an AIOps incident analyst for a containerized web service. Read the ALERT, METRICS, LOGS and NETWORK sections and return one JSON object only. Respond in English.
+# ACTION GUIDE 한 줄 설명 (조치별). #123: 대상 바인딩이 있으면 허용 조치만 프롬프트에 보인다.
+ACTION_GUIDE = {
+    "NONE": "benign activity, a false positive, or the problem has already recovered.",
+    "NOTIFY": "a human must decide, or the fitting fix is not one of the automated actions.",
+    "THROTTLE": "resource pressure while the service still answers requests.",
+    "RESTART": "the service failed or is degraded and a restart is expected to restore it.",
+    "PAUSE": "a compromised container whose state must be frozen for forensics.",
+    "ISOLATE": "active data exfiltration or network attack from a container.",
+    "KILL_SESSIONS": "the database connection pool is exhausted by idle sessions or long-running queries.",
+    "LOCK_ACCOUNT": "a credential attack against one application account.",
+    "RECREATE": "the container must be replaced by a clean copy of its approved image.",
+    "ROLLBACK": "the failure began right after a deployment or configuration change.",
+}
+NOT_EXECUTABLE_NOTE = "Actions not listed above cannot be executed on this target; when such an action would fit, choose NOTIFY."
+
+
+def system_prompt(allowed_actions=None) -> str:
+    """
+    v2 system 프롬프트. allowed_actions(#123, 대상별 실행 가능 1차 조치)가 None 이면 모든 1차 조치를
+    보여 주고, 있으면 그 조치만 ACTION GUIDE 와 action_type 목록에 남긴다 — 실행할 수 없는 조치는 모델이
+    고를 수 없게 하는 것이 먼저고, 파서 검사(schemas/executable.apply_executable)는 이중 안전장치다.
+    """
+    actions = tuple(ACTION_TYPES if allowed_actions is None else allowed_actions)
+    guide = "\n".join(f"- {a}: {ACTION_GUIDE[a]}" for a in actions if a in ACTION_GUIDE)
+    if allowed_actions is not None and len(actions) < len(ACTION_TYPES):
+        guide += "\n- " + NOT_EXECUTABLE_NOTE
+    return f"""You are an AIOps incident analyst for a containerized web service. Read the ALERT, METRICS, LOGS and NETWORK sections and return one JSON object only. Respond in English.
 
 Every evidence item in the input starts with an ID in brackets, such as [A1], [M2], [L3], [N1]. All times are UTC.
 
 FIELDS (all required):
 - root_cause: at most 2 sentences (max 400 characters): the cause and why the chosen action fits.
 - incident_class: one of {" | ".join(INCIDENT_CLASSES)}. benign = normal activity or a false positive.
-- action_type: one of {" | ".join(ACTION_TYPES)}.
+- action_type: one of {" | ".join(actions)}.
 - action_type may also be an action listed in the RECOMMEND-ONLY ACTIONS section, when that section is present.
 - action_targets: exactly one value from the ACTION TARGETS section, or [] when action_type is {" or ".join(NO_TARGET_ACTIONS)}. LOCK_ACCOUNT takes an "{ACCOUNT_TARGET_PREFIX}<id>" value; every other action takes the alert target. Use only listed values; if no listed value fits, choose NOTIFY.
 - action_parameters: {{}} for the actions in ACTION GUIDE. A RECOMMEND-ONLY action needs every parameter it lists, each set to one listed value, and evidence must include an ID shown next to each chosen value.
@@ -61,18 +89,12 @@ FIELDS (all required):
 - confidence: number from 0.0 to 1.0.
 
 ACTION GUIDE:
-- NONE: benign activity, a false positive, or the problem has already recovered.
-- NOTIFY: a human must decide, or the fitting fix is not one of the automated actions.
-- THROTTLE: resource pressure while the service still answers requests.
-- RESTART: the service failed or is degraded and a restart is expected to restore it.
-- PAUSE: a compromised container whose state must be frozen for forensics.
-- ISOLATE: active data exfiltration or network attack from a container.
-- KILL_SESSIONS: the database connection pool is exhausted by idle sessions or long-running queries.
-- LOCK_ACCOUNT: a credential attack against one application account.
-- RECREATE: the container must be replaced by a clean copy of its approved image.
-- ROLLBACK: the failure began right after a deployment or configuration change.
+{guide}
 
 Input marked "truncated", "omitted" or "value lookup failed" is incomplete: say so and lower confidence instead of guessing."""
+
+
+SYSTEM_PROMPT_V2 = system_prompt()
 
 
 # 조치의 성립 조건 (#122). 11-30·12-01 측정에서 LLM 은 들어오는 공격·의존 장애·정상 부하에 ISOLATE·RESTART·
@@ -648,13 +670,16 @@ def evidence_profile(alert_labels: dict, rule, metrics: dict, logs: list, networ
 class PromptBuilderV2:
     def build(self, alert, metrics: dict, logs: list[dict], container_name: str | None = None,
               network=None, rule=None, received_at=None, log_meta: dict | None = None,
-              policy=None, identity=None, evidence_sources=None, escalation_rules: bool = False) -> dict:
+              policy=None, identity=None, evidence_sources=None, escalation_rules: bool = False,
+              bindings: dict | None = None) -> dict:
         """
         반환: system, user, evidence_ids(프롬프트에 붙인 ID), target_values({증거 ID: 대상 후보}),
         action_candidates({2차 조치: {파라미터: {값: [근거 증거 ID]}}}), evidence_profile(관측 신호, #122),
         truncated(섹션 하나라도 잘림), sections(섹션별 추정 토큰·예산·잘림·생략 수), builder="v2".
         escalation_rules=True 면 system 끝에 ESCALATION_RULES 지침을 붙인다. 기본 False: 12-03 측정에서 지침은 과잉대응을
         조금만 줄이고 입력 잘림·홀드아웃 악화를 냈다(docs/llm/ESCALATION_POLICY.md 6절). 하네스 --arm prompt|both 가 켠다.
+        bindings(#123, schemas.executable.load_bindings 결과)가 있으면 대상별 실행 가능 1차 조치만 프롬프트·스키마에
+        남기고 allowed_actions 로 돌려준다. None 이면 제한 없음(allowed_actions=None).
         """
         if policy is None:
             from prompt.builder import _load_policy
@@ -685,7 +710,9 @@ class PromptBuilderV2:
             sections[name] = {"tokens_est": est_tokens(text), "budget": SECTION_BUDGETS[name],
                               "truncated": truncated, "omitted": omitted}
         user = "\n".join(texts) + "\n\nAnalyze the above data and respond with JSON only."
-        system = SYSTEM_PROMPT_V2 + (ESCALATION_RULES if escalation_rules else "")
+        allowed = allowed_actions(identity, bindings, account_candidates=any(
+            v.startswith(ACCOUNT_TARGET_PREFIX) for v in candidates(target_values)))
+        system = system_prompt(allowed) + (ESCALATION_RULES if escalation_rules else "")
         if identity is not None and getattr(identity, "runtime", None) == "host":
             system += HOST_NOTE
         return {
@@ -695,6 +722,7 @@ class PromptBuilderV2:
             "target_values": target_values,
             "action_candidates": action_candidates,
             "evidence_profile": evidence_profile(_labels(alert), rule, metrics, logs or [], network, policy),
+            "allowed_actions": list(allowed) if allowed is not None else None,
             "truncated": any(s["truncated"] for s in sections.values()),
             "sections": sections,
             "builder": "v2",
