@@ -941,6 +941,7 @@ async def call_llm(prompt: dict) -> LLMAnalysisResult:
     evidence_ids = prompt.get("evidence_ids")   # legacy 프롬프트는 증거 ID 가 없다 (None)
     target_values = prompt.get("target_values")  # legacy 프롬프트는 대상 후보가 없다 (None)
     action_candidates = prompt.get("action_candidates")  # 2차 조치 후보 (v2 만, #109)
+    evidence_profile = prompt.get("evidence_profile")    # 조치 상한용 관측 신호 (v2 만, #122)
     fmt = output_schema(evidence_ids, target_values, action_candidates)
     last_raw: str | None = None
     result = LLMAnalysisResult.invalid(["llm_call_failed"])
@@ -958,8 +959,12 @@ async def call_llm(prompt: dict) -> LLMAnalysisResult:
                 done_reason=data.get("done_reason"), prompt_eval_count=data.get("prompt_eval_count"),
                 num_ctx=settings.llm_num_ctx, num_predict=settings.llm_num_predict,
                 target_values=target_values, action_candidates=action_candidates,
+                evidence_profile=evidence_profile,
             )
             if result.analysis_status == "valid":
+                if result.cap_reason:
+                    logger.info(f"[Pipeline] 조치 상한: {result.proposed_action} -> NOTIFY ({result.cap_reason}) "
+                                f"signals={ {k: v for k, v in (evidence_profile or {}).items() if k != 'basis'} }")
                 return result
             logger.error(f"[Pipeline] LLM 응답 검증 실패 (시도 {attempt + 1}/2): "
                          f"{result.invalid_reasons} | 원본: {last_raw!r}")

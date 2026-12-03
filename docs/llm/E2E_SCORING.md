@@ -73,6 +73,8 @@ python -m eval.e2e_score --results ../rca.json --runs ../scenarios/v2/fixtures_d
 | 증거에 없는 대상 생성률 | LLM이 대상이 필요한 조치를 골랐을 때 대상이 증거에 없어 낮춰진(`target_reason=target_not_in_evidence`) 비율 |
 | 다운그레이드율 | 유효한 분석 중 `target_validation=downgraded` 비율. 사유별 개수는 `downgrade: <사유>` 행 |
 | threat_level / incident_class 정확도, 과잉·과소대응률, confidence 분포 | 하네스와 같음 |
+| 조치 상한 적용률 (`cap_rate`) | 유효한 분석 중 `cap_reason` 이 있는(고위험 조치가 NOTIFY 로 낮춰진) 비율. 사유별 개수는 `cap: <사유>` 행 ([ESCALATION_POLICY.md](ESCALATION_POLICY.md)) |
+| 상한으로 정답 놓친 비율 (`cap_harm_rate`) | 상한에 걸린 것 중 LLM 이 고른 조치(`proposed_action`)가 정답이었던 비율. 상한이 과하게 깎는지 본다 |
 
 정답 기준(`expected_action`)은 바꾸지 않았다. 이상 조치는 참고 기준으로만 함께 보고한다.
 프롬프트 토큰·지연은 RCA 항목에 없어 `n/a`로 나온다. pipeline 로그의 `[LLM] model=… prompt_eval_count=… total_duration=…` 줄로 따로 확인한다.
