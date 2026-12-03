@@ -46,14 +46,14 @@ native 실행기는 대역)와 `aiops/pipeline/tests/test_recommend.py`의 `Egre
 
 ## 커널 실행 범위
 
-이미 로컬에 존재하는 digest-pinned helper image에서 `/sbin/iptables`를 실행한다.
+이미 로컬에 존재하는 digest-pinned helper image에서 `/usr/sbin/iptables`를 실행한다.
 이미지를 pull/build하거나 사용자 명령을 실행하지 않는다. helper는 exact target ID의 network
 namespace를 공유하고 `cap_drop=ALL`, `cap_add=NET_ADMIN`, read-only rootfs, no-new-privileges,
 명시 자원 상한을 사용한다. host network/PID·privileged·Docker socket mount는 사용하지 않는다.
 `/run`에는 dedicated `leafy-egress-locks` volume을 공유해 helper들 간 xtables lock을 사용한다.
 
 helper image는 운영자가 검토한 Dockerfile로 사전에 빌드하고 실제 image ID를 고정해야 한다.
-예시 구조는 Linux 최소 이미지에 iptables만 설치하고 `/sbin/iptables`를 제공하는 것이다.
+예시 구조는 Linux 최소 이미지에 iptables만 설치하고 `/usr/sbin/iptables`를 제공하는 것이다.
 특정 배포판 tag만으로 검증 완료로 간주하지 말고 image digest와 netfilter backend 호환성을 인수한다.
 Docker Desktop에서는 **Linux VM 안의 대상 컨테이너 namespace**를 조작한다.
 Windows 호스트 방화벽·공유 브리지 전체·다른 컨테이너의 네트워크를 변경하지 않는다.
