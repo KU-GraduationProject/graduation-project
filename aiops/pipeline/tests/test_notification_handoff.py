@@ -120,8 +120,9 @@ class NotificationHandoffTests(unittest.IsolatedAsyncioTestCase):
 
     def test_team_proposal_candidates_remain_recommendations(self):
         def parse(action):
+            # threat_level=low 는 조치 상한(#122, schemas/escalation.py)에 걸려 NOTIFY 가 되므로 medium 으로 둔다
             return parse_analysis(json.dumps({"root_cause": "x", "incident_class": "failure",
-                "action_type": action, "action_targets": [], "target_evidence": [], "threat_level": "low",
+                "action_type": action, "action_targets": [], "target_evidence": [], "threat_level": "medium",
                 "evidence": [], "confidence": .5}), evidence_ids=None)
         for action in ACTION_TYPES:
             self.assertEqual(parse(action).action_type, action)
