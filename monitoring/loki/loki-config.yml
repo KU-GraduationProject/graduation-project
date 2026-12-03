@@ -2,6 +2,15 @@ auth_enabled: false
 
 server:
   http_listen_port: 3100
+  # gRPC 메시지 한도 (#126). 기본 4MB면 fluentd가 보낸 push 하나가 distributor→ingester gRPC에서
+  # ResourceExhausted(500)로 거부된다. fluentd Loki 출력은 chunk_limit_size 1m 이므로
+  # 수신 한도 16MB는 JSON 변환·라벨로 커지는 몫까지 감싸는 여유다 (상한 1MB < 수신 16MB).
+  # 송신 한도도 같게 맞춰 큰 조회 결과가 같은 이유로 잘리지 않게 한다.
+  # 수집 속도 한도(limits_config.ingestion_rate_mb 4 / ingestion_burst_size_mb 6, 기본값)는 그대로 둔다.
+  # 초과 시 429는 fluentd가 재시도해 통과한다. 단 push 하나가 burst(6MB)보다 크면 429가 영원히 반복되므로
+  # chunk 상한(1MB)은 이 값보다도 작아야 한다.
+  grpc_server_max_recv_msg_size: 16777216
+  grpc_server_max_send_msg_size: 16777216
 
 # common 블록으로 스토리지/링 설정을 한 곳에서 관리 (Loki 2.8+)
 common:
