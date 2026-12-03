@@ -44,6 +44,9 @@ tailscale serve --bg --https=443 http://127.0.0.1:8002
 ```
 
 **L3. 설정 생성.** 저장소 루트에서 실행한다. 컨테이너 이름이 `leafy-backend/frontend/minio`가 아니면 `--container backend=<이름>`으로 준다.
+`deploy/leafy-pc/network-observer/config/observer.yml`의 `observer.instance`(기본 `leafy-backend-netns`)를 읽어 번들의 `network`에 싣는다.
+이 값이 분리 구성 network 룰과 AIOps backend 바인딩의 유일한 출처다 (#128). null·빈 값·`REPLACE_…`이면 실패한다.
+enricher가 다른 파일을 읽으면 `--observer-config <경로>`로 같은 파일을 준다.
 ISOLATE를 허용하려면 끊을 업무 네트워크와 남길 관리 네트워크를 둘 다 주고, 둘 다 붙은 컨테이너에만 허용된다.
 
 macOS
@@ -66,6 +69,8 @@ python tools\split_setup\split_setup.py leafy --site gc-pc --aiops-ip <AIOps IP>
 - backend `docker restart` 뒤 Zeek이 실행 중인 namespace에서 lo를 제외한 활성 인터페이스가 기본 10초 동안 없으면 Zeek이 종료되고 Docker가 재시작을 시도한다. 비활성 Linux 터널(`tunl0` 등)은 무시한다. 재부착 여부는 Zeek 기동 시각이 갱신된 뒤 업무 트래픽을 발생시켜 `network-events.jsonl`에 새 이벤트가 들어오는지 확인한다. backend 기동이 늦어 Zeek이 재부착에 실패하면 backend 기동 후 `docker compose restart network-observer-zeek`를 실행한다.
 - 단일 네트워크에서 ISOLATE하면 활성 인터페이스가 사라져 RECONNECT 전까지 Zeek이 반복 재시작할 수 있다. 관리망 인터페이스가 활성 상태로 남아 있으면 Zeek은 업무망을 기다린다.
 - backend를 재생성(컨테이너 ID 변경)했으면 `docker compose up -d --force-recreate network-observer-zeek`를 실행한다 (#99).
+- `observer.yml`의 `observer.instance`가 비어 있으면 안 된다. 이벤트 body의 `observer_instance`가 이 값이고, 브리지 관측점(`leafy-net-bridge`)과 달라야 한다.
+  확인: `network-events.jsonl` 최근 줄의 `"observer_instance"`가 이 값이다.
 
 **L5. Agent (disabled로 먼저).**
 ```bash
@@ -103,7 +108,17 @@ python3 tools/rulepack/generate_v2_split.py --bundle <aiops-bundle.json> --check
 - 번들에서는 site/source/컨테이너 이름만 읽는다 (IP·id는 룰에 들어가지 않는다). 호스트 PG 정체성은 `LEAFY_HOST_PG_SOURCE`/`LEAFY_HOST_PG_TARGET`(기본값은 `split_setup.HOST_PG_DEFAULTS`)이며 생성기와 A1이 같은 값을 써야 한다.
 - A1 출력 중 `nginx-exporter.yml`, `postgres-exporter.yml`, `leafy-telemetry.yml`을 `monitoring/prometheus/targets/`로 복사한다 (Git 제외).
 - `aiops.env`의 `LEAFY_HOST_PG_SITE/SOURCE/TARGET`도 `.env`에 넣는다 (Fluentd가 호스트 PG 로그에 site/source/target 라벨을 붙인다. 비우면 붙지 않는다). 재생성 후 fluentd·loki·prometheus를 재시작한다.
-- 한계: Zeek 이벤트의 `observer_instance`가 null이라 Pipeline 네트워크 바인딩은 없다 (경보 정체성은 site/target 매칭). 호스트 PG의 DBConnectionLimit은 F2-c가 BLOCKED라 제외했다. 측정 PC에서 nginx-exporter(9113)·postgres-exporter(9187) 기동과 Tailscale 노출은 선행 확인이 필요하다 (`up{job="nginx-exporter"}`, `up{job="postgres-exporter"}`).
+- 네트워크(S2-b/S2-d): 룰은 번들 `network.observer_instance`(측정 PC `observer.yml`)와 같은 이벤트만 세고, A1의 `OBSERVATION_BINDINGS` backend 행에도 같은 값의 network 범위가 들어간다 (#128). 경보가 센 이벤트를 Pipeline이 근거로 읽는다. null instance 이벤트와 브리지 관측점 이벤트는 세지도 읽지도 않는다. 번들에 `network`가 없으면(이전 번들) A1과 생성기가 실패하니 L3부터 다시 만든다.
+- 한계: 호스트 PG의 DBConnectionLimit은 F2-c가 BLOCKED라 제외했다. 측정 PC에서 nginx-exporter(9113)·postgres-exporter(9187) 기동과 Tailscale 노출은 선행 확인이 필요하다 (`up{job="nginx-exporter"}`, `up{job="postgres-exporter"}`).
+
+**A2-N. observer instance 반영 절차 (#128).** instance를 처음 넣거나 바꿨을 때 한 번 한다.
+1. 측정 PC: `deploy/leafy-pc/network-observer`에서 `docker compose up -d --force-recreate network-observer-enricher` (enricher는 기동 시 설정을 읽는다).
+   `network-events.jsonl` 새 줄의 `observer_instance`가 바뀐 값인지 본다. 반영 전 이벤트(null)는 세지 않는다.
+2. 측정 PC: L3 `split_setup.py leafy`를 다시 실행해 새 `aiops-bundle.json`을 AIOps 장비로 보낸다 (`--force`로 allowlist 덮어쓰기).
+3. AIOps 장비: A1 `split_setup.py aiops` → `aiops.env`의 `OBSERVATION_BINDINGS`를 `.env`에 갱신 → pipeline 재생성
+   (`docker compose -f docker-compose.aiops.yml up -d --force-recreate pipeline`).
+4. AIOps 장비: A2-V2 `generate_v2_split.py --bundle`로 룰 재생성 → loki 재시작. 커밋본과 다르면(`--check` STALE) 새 profile과 룰을 함께 커밋한다.
+5. 룰 창(약 5분)이 지난 뒤 S2-b를 실행해 collector의 network 근거가 1건 이상인지(`scope_unavailable` 없음) 확인한다.
 
 **A3. 연결 확인**
 

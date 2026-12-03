@@ -67,7 +67,12 @@ def fake_bundle():
     targets = [{"service": s, "name": n, "container_id": c * 64} for s, n, c in
                (("backend", "leafy-backend", "a"), ("frontend", "leafy-frontend", "b"), ("minio", "leafy-minio", "c"))]
     return {"version": 1, "site": SITE, "source": "gc-pc-docker", "project": "p", "leafy_ip": "192.0.2.2",
-            "aiops_ip": "192.0.2.1", "targets": targets}
+            "aiops_ip": "192.0.2.1", "targets": targets, "network": split_setup.observer_network()}
+
+
+def bridge_network():
+    """S3 bridge observation point on the same measurement PC (observer-bridge.yml)."""
+    return split_setup.observer_network(split_setup.OBSERVER_CONFIG.with_name("observer-bridge.yml"))
 
 
 def bindings(config=None):
@@ -82,9 +87,12 @@ class SplitContractTests(unittest.TestCase):
     def test_committed_profile_matches_bundle_derived_profile_and_defaults_live_in_split_setup(self):
         c = profile()
         self.assertEqual(c, gen.profile_from_bundle(fake_bundle(), {}))
-        self.assertEqual(c["host_postgres"], {"site": SITE, **split_setup.HOST_PG_DEFAULTS})
-        self.assertEqual((c["network"], c["thresholds"]), (v2.SPLIT_NETWORK, v2.DEFAULTS))
         text = "".join(Path(ROOT / "tools/rulepack" / f).read_text() for f in ("scenario_v2.py", "generate_v2_split.py"))
+        self.assertEqual(c["host_postgres"], {"site": SITE, **split_setup.HOST_PG_DEFAULTS})
+        # The measurement PC observer.yml is the only source of the instance (#128).
+        self.assertEqual((c["network"], c["thresholds"]), (split_setup.observer_network(), v2.DEFAULTS))
+        self.assertEqual(c["network"]["observer"], v2.SPLIT_NETWORK["observer"])
+        self.assertNotIn(c["network"]["observer_instance"], text)
         for default in split_setup.HOST_PG_DEFAULTS.values():
             self.assertNotIn(default, text)
         env = {"LEAFY_HOST_PG_SOURCE": "fixture-src", "LEAFY_HOST_PG_TARGET": "fixture-pg"}
@@ -104,7 +112,12 @@ class SplitContractTests(unittest.TestCase):
                    lambda c: c.update(source="stdout"),
                    lambda c: c.update(extra=1),
                    lambda c: c["thresholds"].update(login_failures=3),
-                   lambda c: c["network"].update(observer_instance="capture-1"),
+                   lambda c: c["network"].update(observer_instance=None),
+                   lambda c: c["network"].update(observer_instance=""),
+                   lambda c: c["network"].update(observer_instance="REPLACE_ME"),
+                   lambda c: c["network"].update(observer_instance="bad name"),
+                   lambda c: c["network"].update(extra="x"),
+                   lambda c: c["network"].pop("observer_instance"),
                    lambda c: c["network"].update(observer="other-observer"),
                    lambda c: c["host_postgres"].update(source=c["source"]),
                    lambda c: c["host_postgres"].update(site="other-site"),
@@ -123,6 +136,28 @@ class SplitContractTests(unittest.TestCase):
             c = profile(); mutate(c)
             with self.assertRaises(ValueError):  # network needs backend, nginx exporter needs frontend
                 build(c)
+
+    def test_observer_instance_flows_from_bundle_to_rules_and_backend_binding_only(self):
+        net = profile()["network"]
+        network_rules = [r for r in rules("loki") if 'log_type="network"' in r["expr"]]
+        self.assertEqual({r["alert"] for r in network_rules}, {"V2RepeatedExternalConnections", "V2InternalPortScan"})
+        for r in network_rules:
+            self.assertIn("| v2_observer_instance=" + json.dumps(net["observer_instance"]) + " ", r["expr"])
+            self.assertNotIn("<nil>", r["expr"])
+        rows = bindings()
+        self.assertEqual([(b.identity.service, b.network) for b in rows if b.network], [("backend", net)])
+        # The bridge observer is another observation point: never the backend binding's evidence.
+        self.assertNotEqual(bridge_network()["observer_instance"], net["observer_instance"])
+        self.assertEqual(bridge_network()["observer"], net["observer"])
+
+    def test_bundle_without_observer_instance_fails(self):
+        for change in (lambda b: b.pop("network"), lambda b: b["network"].update(observer_instance=None),
+                       lambda b: b["network"].update(observer_instance="")):
+            b = fake_bundle(); change(b)
+            with self.subTest(bundle=b.get("network")), self.assertRaises(ValueError):
+                gen.profile_from_bundle(b, {})
+        b = fake_bundle(); b["targets"] = [t for t in b["targets"] if t["service"] != "backend"]; b.pop("network")
+        self.assertIsNone(gen.profile_from_bundle(b, {})["network"])  # no backend -> no network rules, by reason
 
     def test_optional_producers_are_excluded_with_a_reason(self):
         c = profile(); c.update(network=None, host_postgres=None, exporters={})
@@ -348,11 +383,13 @@ class SplitNativeLogTests(unittest.TestCase):
                  ("ok", "/index.html"))]
         self.assertEqual(native_matches(p, rows), {"raw", "enc"})
 
-    def test_native_null_observer_instance_backend_only(self):
-        base = {"observer": "network-observer", "observer_instance": None, "src_container": "leafy-backend"}
+    def test_native_configured_observer_instance_backend_only(self):
+        net = profile()["network"]
+        base = {"observer": net["observer"], "observer_instance": net["observer_instance"], "src_container": "leafy-backend"}
         p = v2.allinone_network_pipeline(profile())
         rows = [event(fixture_id="ok", **base), event(fixture_id="other-observer", **{**base, "observer": "x"}),
-                event(fixture_id="has-instance", **{**base, "observer_instance": "capture-1"}),
+                event(fixture_id="null-instance", **{**base, "observer_instance": None}),
+                event(fixture_id="bridge", **{**base, **bridge_network()}),
                 event(fixture_id="other-container", **{**base, "src_container": "leafy-frontend"})]
         self.assertEqual(native_matches(p, rows), {"ok"})
 

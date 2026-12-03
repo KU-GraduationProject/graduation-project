@@ -1,8 +1,10 @@
 """Generate rules for the split deployment (measurement PC runs Leafy, AIOps PC runs Loki/Prometheus).
 
 Inputs: the aiops-bundle.json that tools/split_setup/split_setup.py made on the Leafy PC
-(only site/source/container names are read; addresses and container IDs never reach
-the profile or the rules) and the shared allowlist.
+(only site/source/container names and the observer name/instance are read; addresses and
+container IDs never reach the profile or the rules) and the shared allowlist.
+The observer instance is the measurement PC observer.yml value (#128): the same value goes into
+the backend network binding (split_setup.py aiops), so alerts and Pipeline evidence match.
   python tools/rulepack/generate_v2_split.py --bundle aiops-bundle.json   # write profile + rules
   python tools/rulepack/generate_v2_split.py [--bundle ...] --check       # exit 1 if stale, write nothing
 Host PostgreSQL identity: LEAFY_HOST_PG_SOURCE / LEAFY_HOST_PG_TARGET (defaults in split_setup.HOST_PG_DEFAULTS).
@@ -50,7 +52,7 @@ def replaced(config):
 
 
 def profile_from_bundle(bundle, environ=None):
-    """Only site/source/container names come from the bundle; everything else is fixed by the split contract."""
+    """Only site/source/container names and the observer come from the bundle; the rest is fixed by the split contract."""
     site, source = bundle["site"], bundle["source"]
     targets = {t["service"]: t["name"] for t in bundle["targets"]}
     targets = {s: targets[s] for s in v2.SPLIT_SERVICES if s in targets}
@@ -58,7 +60,8 @@ def profile_from_bundle(bundle, environ=None):
         raise ValueError("bundle targets must be unique frontend/backend/minio containers")
     return {"version": 1, "mode": "split", "site": site, "source": source, "thresholds": dict(v2.DEFAULTS),
             "targets": targets,
-            "network": dict(v2.SPLIT_NETWORK) if "backend" in targets else None,
+            # Fails (SetupError) on a missing/null instance: never drop the network rules silently.
+            "network": split_setup.bundle_network(bundle) if "backend" in targets else None,
             "host_postgres": split_setup.host_pg_identity(site, source, list(targets.values()), environ),
             "exporters": {k: dict(v) for k, v in v2.SPLIT_EXPORTERS.items()}}
 

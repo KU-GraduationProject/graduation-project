@@ -177,6 +177,56 @@ class SplitSetupTests(unittest.TestCase):
             self.aiops()
         self.assertEqual({path: path.read_bytes() for path in written}, before)
 
+    def test_observer_instance_reaches_bundle_and_only_the_backend_network_binding(self):
+        # #128: 측정 PC observer.yml의 instance가 유일한 출처. 표준 라이브러리 파서는 PyYAML과 같은 값을 읽는다.
+        for path in (setup.OBSERVER_CONFIG, setup.OBSERVER_CONFIG.with_name("observer-bridge.yml")):
+            expected = yaml.safe_load(path.read_text(encoding="utf-8"))["observer"]
+            self.assertEqual(setup.observer_network(path),
+                             {"observer": expected["name"], "observer_instance": expected["instance"]})
+        _, _, _, bundle = self.leafy()
+        self.assertEqual(bundle["network"], setup.observer_network())
+        self.aiops()
+        rows = parse_bindings(self.env(self.dir / "aiops/aiops.env")["OBSERVATION_BINDINGS"].strip("'"))
+        self.assertEqual([(b.identity.service, b.network) for b in rows if b.network], [("backend", bundle["network"])])
+        bridge = setup.observer_network(setup.OBSERVER_CONFIG.with_name("observer-bridge.yml"))
+        self.assertNotEqual(bridge["observer_instance"], bundle["network"]["observer_instance"])
+
+    def test_observer_config_parser_scalars(self):
+        cases = {"instance: capture-a": "capture-a", "instance: 'capture-b'  # note": "capture-b",
+                 'instance: "capture-c"': "capture-c", "instance: capture-d # note": "capture-d",
+                 "instance: null": None, "instance: ~": None, "instance:": None, "instance: # none": None}
+        for line, expected in cases.items():
+            path = self.dir / "observer.yml"
+            path.write_text("# c\nobserver:\n  name: network-observer\n  " + line + "\ncapture:\n  instance: other\n")
+            with self.subTest(line=line):
+                self.assertEqual(yaml.safe_load(path.read_text())["observer"]["instance"], expected)
+                if expected is None:
+                    with self.assertRaises(setup.SetupError):
+                        setup.observer_network(path)
+                else:
+                    self.assertEqual(setup.observer_network(path)["observer_instance"], expected)
+
+    def test_null_observer_instance_or_old_bundle_fails_before_writing(self):
+        for text in ("observer:\n  name: network-observer\n  instance: null\n",
+                     "observer:\n  name: network-observer\n  instance: REPLACE_WITH_INSTANCE\n",
+                     "observer:\n  name: network-observer\n", "capture:\n  instance: x\n"):
+            path = self.dir / "bad-observer.yml"
+            path.write_text(text)
+            with self.subTest(text=text), self.assertRaisesRegex(setup.SetupError, "observer"):
+                self.leafy("--observer-config", str(path))
+            self.assertFalse((self.dir / "leafy").exists())
+        with self.assertRaises(setup.SetupError):
+            self.leafy("--observer-config", str(self.dir / "missing.yml"))
+        self.leafy()
+        bundle_path = self.dir / "leafy/aiops-bundle.json"
+        bundle = json.loads(bundle_path.read_text())
+        for change in (lambda b: b.pop("network"), lambda b: b["network"].update(observer_instance=None)):
+            b = copy.deepcopy(bundle); change(b)
+            bundle_path.write_text(json.dumps(b))
+            with self.subTest(network=b.get("network")), self.assertRaisesRegex(setup.SetupError, "network"):
+                self.aiops()
+            self.assertFalse((self.dir / "aiops").exists())
+
     def test_host_postgres_binding_env_and_exporter_targets(self):
         self.leafy()
         with patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("LEAFY_HOST_PG_")}):
