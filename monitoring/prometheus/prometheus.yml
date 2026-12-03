@@ -19,6 +19,11 @@ scrape_configs:
     static_configs:
       - targets: ["cadvisor:8080"]
 
+  # 컨테이너 지표 증거(#127). cAdvisor와 같은 지표 이름을 내므로 올인원 경보식은 job으로 producer를 고정한다.
+  - job_name: "leafy-telemetry"
+    static_configs:
+      - targets: ["leafy-telemetry:9108"]
+
   - job_name: "nginx-exporter"
     static_configs:
       - targets: ["nginx-exporter:9113"]

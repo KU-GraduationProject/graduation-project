@@ -133,6 +133,14 @@ PYTHONPATH=scenarios python -m unittest discover -s scenarios/v2/tests -v
   근거로 읽는다. 관측점이 backend netns에 붙어 있으므로 network 범위는 backend 행에만 있다. instance가 null이거나 비면
   생성기가 실패한다(network 룰을 조용히 빼지 않는다).
 - 경보 라벨은 site=`allinone`, source=`allinone-compose` 고정값과 service/runtime/target이다.
+- 컨테이너 지표 증거(#127): compose `leafy-telemetry` 서비스가 분리 구성과 같은 collector(`deploy/leafy-pc/telemetry/exporter.py`)로
+  compose cAdvisor의 `/docker/<id>`를 Docker API의 전체 ID·compose project/service·이름과 매 수집마다 대조한 뒤 identity 5개 라벨을 붙인다.
+  frontend·backend·minio 바인딩은 `metrics_profile=gc-telemetry-v1`, `metrics={job="leafy-telemetry", instance, 5개 라벨}`이며
+  **컨테이너 ID를 넣지 않는다**(재생성마다 바뀜). collector가 db를 지원하지 않으므로 leafy-db 바인딩에는 metrics 범위가 없다.
+  collector 설정(`monitoring/telemetry/allinone.config.json`)도 생성물이다.
+- collector가 cAdvisor·Pipeline과 같은 지표 이름(`container_*`, `container_name_info`, `aiops_docker_*`)을 내므로, 올인원 경보식의 입력은
+  원래 producer(`job="cadvisor"`, `job="pipeline-metadata"`)로 고정한다. 고정하지 않으면 `on(id)` 조인이 many-to-many가 되거나
+  경보 라벨 적용 후 labelset이 겹쳐 HighCpuUsage·HighMemoryUsage·ContainerRestarted가 평가 오류가 난다.
 - Loki는 `monitoring/loki/rules-allinone`을 마운트한다. 기존 `monitoring/loki/rules`의 원본은 M2~M5 생성기와 Pipeline rulegen의
   고정 입력이라 그대로 두고, 올인원 룰이 대체하는 VulnerabilityScanningDetected·PathTraversalAttempt·UnauthorizedDBAccess만 뺀 사본을 쓴다.
 - 반출 2종은 기존 UnauthorizedDataTransfer/Early(같은 allowlist)가 같은 사건을 잡으므로 V2 반출 룰은 만들지 않는다.
@@ -146,3 +154,5 @@ PYTHONPATH=scenarios python -m unittest discover -s scenarios/v2/tests -v
 - observer_instance 수정을 받은 뒤 처음 한 번은 network-observer-enricher, Loki, aiops pipeline을 다시 만들어야 새 설정을
   읽는다. 반영 전에 쌓인 null 이벤트는 세지 않으므로, 반영 후 약 5분(룰 창) 뒤에 실측한다.
 - 프로젝트 `.env`에 `OBSERVATION_BINDINGS`를 직접 넣으면 생성된 기본 바인딩을 덮어쓴다(우선순위: 셸 → 프로젝트 .env → 생성 기본값).
+- #127 반영 후에는 `leafy-telemetry`를 띄우고 Prometheus 설정을 다시 읽게 한 뒤, `leafy_telemetry_collection_success{component="resources"}`가
+  1인지 먼저 본다. 0이면 compose cAdvisor 출력이 collector 검사를 통과하지 못한 것이고, 그동안 metrics 증거는 `empty`다(다른 시계열로 대체하지 않는다).

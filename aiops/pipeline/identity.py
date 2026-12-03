@@ -86,7 +86,13 @@ def parse_bindings(raw):
             raise ValueError("metrics scope contradicts binding identity")
         if metrics and not (metrics.get("job") and metrics.get("instance")):
             raise ValueError("metrics require exact job/instance mapped to this site")
-        if metrics and identity.runtime == "container" and not re.fullmatch(r"/docker/[a-f0-9]{64}", metrics.get("id", "")):
+        profile = row.get("metrics_profile", "cadvisor")
+        # gc-telemetry-v1 may omit id: its producer re-verifies cAdvisor id == Docker full id
+        # (and compose project/service/name) on every scrape before attaching the five identity
+        # labels, which the check below requires exactly. A present id must still be a full id.
+        id_optional = profile == "gc-telemetry-v1" and "id" not in metrics
+        if (metrics and identity.runtime == "container" and not id_optional
+                and not re.fullmatch(r"/docker/[a-f0-9]{64}", metrics.get("id", ""))):
             raise ValueError("container metrics require a verified full cAdvisor /docker/<id>")
         if identity.runtime == "host" and metrics.get("id"):
             raise ValueError("host metrics cannot use a container id")
@@ -94,7 +100,6 @@ def parse_bindings(raw):
             raise ValueError("network requires verified observer and observer_instance")
         if network and set(network) - {"observer", "observer_instance"}:
             raise ValueError("network supports observer and observer_instance only")
-        profile = row.get("metrics_profile", "cadvisor")
         if profile not in ("cadvisor", "gc-telemetry-v1"):
             raise ValueError("unsupported metrics profile")
         if profile == "gc-telemetry-v1" and (identity.runtime != "container" or

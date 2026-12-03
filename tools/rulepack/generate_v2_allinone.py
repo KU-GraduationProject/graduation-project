@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -26,7 +27,8 @@ OUTPUTS = {"loki": ROOT / "monitoring/loki/rules-allinone/fake/v2-allinone.rules
            "legacy": ROOT / "monitoring/loki/rules-allinone/fake/legacy.rules.yml",
            "prometheus": ROOT / "monitoring/prometheus/rules/v2-allinone.rules.yml",
            "prometheus_legacy": ROOT / "monitoring/prometheus/rules-allinone/alert.rules.yml",
-           "bindings": ROOT / "aiops/policy/observation-bindings.allinone.env"}
+           "bindings": ROOT / "aiops/policy/observation-bindings.allinone.env",
+           "telemetry": ROOT / "monitoring/telemetry/allinone.config.json"}
 LEGACY = ("monitoring/loki/rules/fake/security-rules.yml", "monitoring/loki/rules/fake/network-allowlist.yml")
 PROMETHEUS_SOURCE = "monitoring/prometheus/rules/alert.rules.yml"
 PROMETHEUS_TARGETS = {"HighCpuUsage": None, "HighMemoryUsage": None, "ContainerRestarted": None,
@@ -35,6 +37,17 @@ PROMETHEUS_TARGETS = {"HighCpuUsage": None, "HighMemoryUsage": None, "ContainerR
 REPLACED = {"VulnerabilityScanningDetected": "V2ReconScan (same 4xx >50/1m, scoped to leafy-frontend)",
             "PathTraversalAttempt": "PathTraversalAttempt (all-in-one: real traversal only; /.git /.env probes -> V2ReconScan)",
             "UnauthorizedDBAccess": "UnauthorizedDBAccess (all-in-one: scoped to leafy-db)"}
+# Container metrics evidence (#127): the compose leafy-telemetry service runs the split
+# collector (deploy/leafy-pc/telemetry/exporter.py) against the compose cAdvisor. It only
+# supports frontend/backend/minio; leafy-db keeps no metrics scope.
+TELEMETRY_SERVICES = ("frontend", "backend", "minio")
+# Existing all-in-one producers. The collector exports the same metric names (cAdvisor
+# families, container_name_info, aiops_docker_*), so every all-in-one alert input is
+# pinned to the producer it was written for; otherwise on(id) joins go many-to-many.
+PRODUCERS = {"cadvisor": ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes",
+                          "container_spec_memory_limit_bytes", "container_network_receive_bytes_total"),
+             "pipeline-metadata": ("container_name_info", "aiops_docker_container_restarts_total",
+                                   "aiops_docker_container_started_at_seconds", "aiops_docker_status_scrape_success")}
 HEADER = ("# ⚠ 자동 생성 파일 — 손으로 고치지 말 것. 2차 V2 룰팩 올인원 모드 (#85)\n"
           "# 재생성: python tools/rulepack/generate_v2_allinone.py  (검사: --check)\n")
 
@@ -61,6 +74,36 @@ def profile_from_repo(root=ROOT):
                         "database": dsn.rsplit("/", 1)[1].split("?", 1)[0]}
     return {"version": 1, "mode": "allinone", "thresholds": dict(v2.DEFAULTS),
             "targets": targets, "network": network, "postgres_exporter": exporter}
+
+
+def telemetry_from_repo(root=ROOT):
+    """Collector config and scrape identity, from compose and prometheus.yml only."""
+    document = yaml.safe_load((root / "docker-compose.yml").read_text())
+    compose = document["services"]
+    jobs = {job["job_name"]: job for job in yaml.safe_load((root / "monitoring/prometheus/prometheus.yml").read_text())["scrape_configs"]}
+    missing = [job for job in (*PRODUCERS, "leafy-telemetry") if job not in jobs]
+    if missing:
+        raise ValueError("prometheus.yml lacks all-in-one producer jobs: " + ", ".join(missing))
+    targets = jobs["leafy-telemetry"]["static_configs"][0]["targets"]
+    if len(targets) != 1:
+        raise ValueError("leafy-telemetry must scrape exactly one collector")
+    return {"job": "leafy-telemetry", "instance": targets[0],
+            "config": {"site": v2.ALLINONE["site"], "source": v2.ALLINONE["source"], "project": document["name"],
+                       "targets": {s: compose[s]["container_name"] for s in TELEMETRY_SERVICES if s in compose}}}
+
+
+def pin_producers(expr):
+    """Add job="<producer>" to every selector of the metrics PRODUCERS lists."""
+    for job, metrics in PRODUCERS.items():
+        for metric in metrics:
+            pattern = re.compile(r"\b" + metric + r"\b(\{([^}]*)\})?")
+            def add(m, job=job, metric=metric):
+                if m.group(2) is not None and re.search(r"\bjob\s*=", m.group(2)):
+                    raise ValueError("producer already pinned: " + m.group(0))
+                inner = m.group(2)
+                return metric + "{job=" + json.dumps(job) + ("," + inner if inner else "") + "}"
+            expr = pattern.sub(add, expr)
+    return expr
 
 
 def legacy_copy(root=ROOT):
@@ -96,6 +139,7 @@ def prometheus_legacy_copy(targets, root=ROOT):
             service = host + "docker-vm{{ else }}" + service + "{{ end }}"
             target = host + "docker-vm{{ else }}" + target + "{{ end }}"
             runtime = host + "host{{ else }}container{{ end }}"
+        rule["expr"] = pin_producers(rule["expr"])
         # Exporter scrape identities and transient cgroup IDs are not observation identities.
         rule["labels"].update(site=v2.ALLINONE["site"], source=v2.ALLINONE["source"],
                               service=service, runtime=runtime, target=target, id="", job="", instance="")
@@ -103,7 +147,7 @@ def prometheus_legacy_copy(targets, root=ROOT):
         document, allow_unicode=True, sort_keys=False)
 
 
-def observation_bindings_env(targets, network=None):
+def observation_bindings_env(targets, network=None, telemetry=None):
     rows = []
     for service, target in targets.items():
         identity = {"site": v2.ALLINONE["site"], "source": v2.ALLINONE["source"],
@@ -114,6 +158,14 @@ def observation_bindings_env(targets, network=None):
         # Zeek shares backend's network namespace, so backend is the only verified network mapping.
         if network is not None and service == "backend":
             row["network"] = {"observer": network["observer"], "observer_instance": network["observer_instance"]}
+        # No container id: it changes on every recreate. gc-telemetry-v1 selects by the collector's
+        # scrape identity plus all five identity labels, which it attaches only after an exact
+        # cAdvisor id == Docker full id match on each scrape.
+        if telemetry is not None and service in telemetry["config"]["targets"]:
+            if telemetry["config"]["targets"][service] != target:
+                raise ValueError("telemetry target differs from the binding target: " + service)
+            row["metrics"] = {"job": telemetry["job"], "instance": telemetry["instance"], **identity}
+            row["metrics_profile"] = "gc-telemetry-v1"
         rows.append(row)
     # Compose resolves the second assignment from the project environment first,
     # then falls back to the literal JSON parsed by the first assignment.
@@ -122,8 +174,9 @@ def observation_bindings_env(targets, network=None):
             + "OBSERVATION_BINDINGS=${OBSERVATION_BINDINGS}\n")
 
 
-def render(config, allowlist):
+def render(config, allowlist, telemetry):
     logs, prom, excluded = v2.build_allinone(config, allowlist)
+    prom = [{**r, "expr": pin_producers(r["expr"])} for r in prom]
     note = "".join("# 제외: " + e + "\n" for e in excluded)
     return {
         "legacy": legacy_copy(),
@@ -132,7 +185,8 @@ def render(config, allowlist):
         "prometheus": HEADER + note + yaml.safe_dump({"groups": [{"name": "scenario-v2-allinone-metrics", "interval": "5s", "rules": prom}]},
                                                     allow_unicode=True, sort_keys=False),
         "prometheus_legacy": prometheus_legacy_copy(config["targets"]),
-        "bindings": observation_bindings_env(config["targets"], config["network"]),
+        "bindings": observation_bindings_env(config["targets"], config["network"], telemetry),
+        "telemetry": json.dumps(telemetry["config"], indent=2) + "\n",
     }
 
 
@@ -141,7 +195,7 @@ def main(argv=None):
     parser.add_argument("--check", action="store_true", help="compare with committed files; write nothing")
     args = parser.parse_args(argv)
     allowlist = yaml.safe_load((ROOT / "aiops/policy/allowlist.yml").read_text())
-    rendered = render(profile_from_repo(), allowlist)
+    rendered = render(profile_from_repo(), allowlist, telemetry_from_repo())
     stale = [k for k, text in rendered.items() if not OUTPUTS[k].exists() or OUTPUTS[k].read_text() != text]
     if args.check:
         for k in stale:

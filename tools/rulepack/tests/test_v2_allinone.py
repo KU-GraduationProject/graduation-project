@@ -94,8 +94,8 @@ class AllInOneContractTests(unittest.TestCase):
 
     def test_committed_rules_are_reproducible(self):
         self.assertEqual(gen.main(["--check"]), 0)
-        rendered = gen.render(gen.profile_from_repo(), policy())
-        self.assertEqual(rendered, gen.render(gen.profile_from_repo(), policy()))
+        rendered = gen.render(gen.profile_from_repo(), policy(), gen.telemetry_from_repo())
+        self.assertEqual(rendered, gen.render(gen.profile_from_repo(), policy(), gen.telemetry_from_repo()))
         for k, text in rendered.items():
             self.assertEqual(gen.OUTPUTS[k].read_text(), text, k)
 
@@ -162,6 +162,7 @@ class AllInOneContractTests(unittest.TestCase):
             for rule in group["rules"]:
                 original_labels = rule["labels"]
                 rule["labels"] = copies[rule["alert"]]["labels"]
+                rule["expr"] = gen.pin_producers(rule["expr"])
                 self.assertEqual({k: rule["labels"][k] for k in original_labels}, original_labels)
                 self.assertEqual({k: rule["labels"][k] for k in ("site", "source", "id", "job", "instance")},
                                  {"site": "allinone", "source": "allinone-compose", "id": "", "job": "", "instance": ""})
@@ -177,7 +178,12 @@ class AllInOneContractTests(unittest.TestCase):
             self.assertEqual(row.match, {"site": "allinone", "target": targets[service]})
             self.assertEqual(row.logs, {"site": "allinone", "service": service, "runtime": "container",
                                         "container_name": targets[service]})
-            self.assertEqual(row.metrics, {})
+            if service in gen.TELEMETRY_SERVICES:
+                identity = {k: getattr(row.identity, k) for k in ("site", "source", "service", "runtime", "target")}
+                self.assertEqual(row.metrics, {"job": "leafy-telemetry", "instance": "leafy-telemetry:9108", **identity})
+                self.assertEqual(row.metrics_profile, "gc-telemetry-v1")
+            else:  # the collector rejects db; no metrics scope rather than a guessed one
+                self.assertEqual((row.metrics, row.metrics_profile), ({}, "cadvisor"))
             network = gen.profile_from_repo()["network"]
             self.assertEqual(row.network, network if service == "backend" else {})
         for rule in rules("loki") + rules("prometheus"):
@@ -201,6 +207,42 @@ class AllInOneContractTests(unittest.TestCase):
     def test_generated_bindings_env_parses(self):
         rows = bindings()  # parse_bindings raises on any contract violation
         self.assertEqual([row.identity.service for row in rows if row.network], ["backend"])
+
+    def test_metrics_scope_never_pins_a_container_id(self):
+        text = gen.OUTPUTS["bindings"].read_text()
+        self.assertNotIn("/docker/", text)
+        self.assertNotIn('"id"', text)
+
+    def test_collector_config_is_generated_from_compose_and_accepted(self):
+        telemetry = gen.telemetry_from_repo()
+        compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+        self.assertEqual(json.loads(gen.OUTPUTS["telemetry"].read_text()), telemetry["config"])
+        self.assertEqual(telemetry["config"], {
+            "site": "allinone", "source": "allinone-compose", "project": compose["name"],
+            "targets": {s: compose["services"][s]["container_name"] for s in gen.TELEMETRY_SERVICES}})
+        sys.path.insert(0, str(ROOT / "deploy/leafy-pc/telemetry"))
+        import exporter
+        self.assertEqual(exporter.Config.load(gen.OUTPUTS["telemetry"]).targets, telemetry["config"]["targets"])
+        service = compose["services"]["leafy-telemetry"]
+        self.assertIn("./" + str(gen.OUTPUTS["telemetry"].relative_to(ROOT)) + ":/config/config.json:ro", service["volumes"])
+        self.assertIn("/var/run/docker.sock:/var/run/docker.sock:ro", service["volumes"])
+        self.assertNotIn("ports", service)
+        self.assertIn("http://cadvisor:8080/metrics", service["command"])
+
+    def test_every_allinone_producer_input_is_pinned(self):
+        self.assertEqual(gen.pin_producers('container_name_info'), 'container_name_info{job="pipeline-metadata"}')
+        self.assertEqual(gen.pin_producers('container_cpu_usage_seconds_total{cpu="total"}'),
+                         'container_cpu_usage_seconds_total{job="cadvisor",cpu="total"}')
+        with self.assertRaises(ValueError):
+            gen.pin_producers('container_name_info{job="leafy-telemetry"}')
+        import re
+        for kind in ("prometheus", "prometheus_legacy"):
+            for group in yaml.safe_load(gen.OUTPUTS[kind].read_text())["groups"]:
+                for rule in group["rules"]:
+                    for job, metrics in gen.PRODUCERS.items():
+                        for metric in metrics:
+                            for m in re.finditer(r"\b" + metric + r"\b(\{[^}]*\})?", rule["expr"]):
+                                self.assertIn('job="' + job + '"', m.group(1) or "", (kind, rule["alert"], m.group(0)))
 
     def test_generator_fails_on_null_or_empty_instance(self):
         source = (ROOT / "aiops/network-observer/config/observer.yml").read_text()
@@ -313,7 +355,20 @@ class AllInOneNativeMetricTests(unittest.TestCase):
             ("HighPostgresConnections", "db", {"datname": "leafy"}, [
                 ('pg_stat_activity_count{job="postgres-exporter",instance="postgres-exporter:9187",datname="leafy"}', "41x90")]),
         ]
+        def producer(name):
+            metric = name.split("{", 1)[0]
+            job = next((j for j, ms in gen.PRODUCERS.items() if metric in ms), None)
+            return name if job is None or "job=" in name else name.replace("{", '{job="' + job + '",', 1)
+        def collector_copy(name):
+            # The leafy-telemetry collector exports the same names with its own job and identity labels.
+            metric = name.split("{", 1)[0]
+            if not any(metric in ms for ms in gen.PRODUCERS.values()) or 'id="/"' in name:
+                return []
+            labels = name.split("{", 1)[1].rstrip("}")
+            labels = ",".join(l for l in labels.split(",") if not l.startswith(("job=", "instance=")))
+            return [metric + '{job="leafy-telemetry",instance="leafy-telemetry:9108",site="allinone",' + labels + "}"]
         for alert, service, carried_labels, series in cases:
+            series = [(producer(n), v) for n, v in series] + [(c, v) for n, v in series for c in collector_copy(n)]
             with self.subTest(alert=alert, service=service):
                 rule = copies[alert]
                 host = service == "docker-vm"
@@ -334,11 +389,17 @@ class AllInOneNativeMetricTests(unittest.TestCase):
                     self.assertNotEqual(resolve_identity({**labels, **extras}, annotations, rows)[2], "resolved")
 
     def test_native_cpu_without_traffic_fires_only_when_requests_flat(self):
-        r = next(x for x in rules("prometheus") if x["alert"] == "CpuSaturationWithoutTraffic" and x["labels"]["target"] == "leafy-backend")
-        cpu = 'container_cpu_usage_seconds_total{id="/docker/abc",cpu="total"}'
-        info = 'container_name_info{id="/docker/abc",name="leafy-backend"}'
+        generated = yaml.safe_load(gen.OUTPUTS["prometheus"].read_text())["groups"][0]["rules"]  # producer-pinned
+        r = next(x for x in generated if x["alert"] == "CpuSaturationWithoutTraffic" and x["labels"]["target"] == "leafy-backend")
+        cpu = 'container_cpu_usage_seconds_total{job="cadvisor",id="/docker/abc",cpu="total"}'
+        info = 'container_name_info{job="pipeline-metadata",id="/docker/abc",name="leafy-backend"}'
         nginx = "nginx_http_requests_total"
         steps = 12 * 40  # 40 minutes at 5s
+        # Same names from the leafy-telemetry collector must not double the join or the sum.
+        collector = [{"series": 'container_cpu_usage_seconds_total{job="leafy-telemetry",site="allinone",id="/docker/abc",cpu="total"}',
+                      "values": "0+5x%d" % steps},
+                     {"series": 'container_name_info{job="leafy-telemetry",site="allinone",id="/docker/abc",name="leafy-backend"}',
+                      "values": "1x%d" % steps}]
         busy = {"series": cpu, "values": "0+5x%d" % steps}           # 1 core sustained
         def short(spike_steps):  # C-b: CPU high only for spike_steps samples at the end
             return {"series": cpu, "values": "0+0.25x%d 0+5x%d" % (steps - spike_steps, spike_steps)}
@@ -346,9 +407,10 @@ class AllInOneNativeMetricTests(unittest.TestCase):
         def surge(n):  # request surge in the last n samples
             return {"series": nginx, "values": "0+10x%d %d+200x%d" % (steps - n, 10 * (steps - n), n)}
         info_s = {"series": info, "values": "1x%d" % steps}
+        busy_with_collector = [busy, *collector]
         expected = [{"exp_labels": r["labels"], "exp_annotations": r["annotations"]}]
         self.promtool(r, [
-            {"interval": "5s", "input_series": [busy, flat, info_s], "alert_rule_test": [{"eval_time": "39m", "alertname": r["alert"], "exp_alerts": expected}]},
+            {"interval": "5s", "input_series": [*busy_with_collector, flat, info_s], "alert_rule_test": [{"eval_time": "39m", "alertname": r["alert"], "exp_alerts": expected}]},
             # F1-a / C-b shape: CPU rises together with nginx requests -> no alert
             {"interval": "5s", "input_series": [short(60), surge(60), info_s], "alert_rule_test": [{"eval_time": "39m55s", "alertname": r["alert"], "exp_alerts": []}]},
             # C-b duration (<=60s high CPU) even without request data change -> below the 2m hold

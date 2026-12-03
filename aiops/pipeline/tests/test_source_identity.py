@@ -31,6 +31,14 @@ def binding_row(site="gc", runtime="container", target="leafy-db"):
     }
 
 
+def telemetry_row(**kw):
+    """gc-telemetry-v1 binding without a container id (all-in-one, #127)."""
+    row = binding_row(**kw)
+    row["metrics"] = {"job": "leafy-telemetry", "instance": "leafy-telemetry:9108", **row["identity"]}
+    row["metrics_profile"] = "gc-telemetry-v1"
+    return row
+
+
 def binding(**kw):
     return parse_bindings(json.dumps([binding_row(**kw)]))[0]
 
@@ -188,6 +196,30 @@ class IdentityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_bindings(json.dumps([row]))
 
+    def test_gc_telemetry_may_omit_id_but_cadvisor_may_not(self):
+        b = parse_bindings(json.dumps([telemetry_row()]))[0]
+        self.assertNotIn("id", b.metrics)
+        for mutate in (
+            lambda r: r.pop("metrics_profile"),                       # cadvisor still needs the full id
+            lambda r: r["metrics"].update(id="/docker/abc"),          # a present id must be full
+            lambda r: r["metrics"].update(id="/"),
+            lambda r: r["metrics"].update(target="leafy-backend"),    # five labels stay exact
+            lambda r: r["metrics"].pop("source"),
+            lambda r: r["metrics"].pop("job"),
+            lambda r: r["metrics"].pop("instance"),
+        ):
+            row = telemetry_row(); mutate(row)
+            with self.assertRaises(ValueError):
+                parse_bindings(json.dumps([row]))
+        with self.assertRaises(ValueError):
+            parse_bindings(json.dumps([telemetry_row(runtime="host", target="pg17-host")]))
+
+    def test_id_less_telemetry_binding_rejects_alerts_carrying_an_id(self):
+        b = parse_bindings(json.dumps([telemetry_row()]))[0]
+        self.assertEqual(resolve_identity({**b.match, "id": "/docker/" + "a" * 64}, {"container": "leafy-db"}, [b])[2],
+                         "identity_conflict")
+        self.assertEqual(resolve_identity({**b.match, "id": ""}, {"container": "leafy-db"}, [b])[2], "resolved")
+
 
 class LogsTests(unittest.IsolatedAsyncioTestCase):
     async def test_queries_isolate_same_service_and_runtime(self):
@@ -287,6 +319,27 @@ class MetricsTests(unittest.IsolatedAsyncioTestCase):
         def handler(req): raise AssertionError("must not call Docker or Prometheus")
         m = await MetricsCollector("http://prom", httpx.MockTransport(handler)).fetch_around("leafy-db", context().anchor, container_id="a"*64)
         self.assertEqual(m.report["status"], "scope_unavailable")
+
+    async def test_gc_telemetry_without_id_keeps_recreated_series_and_rejects_others(self):
+        ctx, seen = context(parse_bindings(json.dumps([telemetry_row()]))[0]), []
+        scope = ctx.binding.metrics
+        old, new = ({**scope, "id": "/docker/" + c * 64, "cpu": "total"} for c in "ab")
+        def handler(req):
+            seen.append(req.url.params["query"])
+            return httpx.Response(200, json={"status": "success", "data": {"resultType": "matrix", "result": [
+                {"metric": old, "values": [[ctx.anchor.timestamp(), "0.9"]]},
+                {"metric": new, "values": [[ctx.anchor.timestamp() + 15, "0.8"]]}]}})
+        m = await MetricsCollector("http://prom", httpx.MockTransport(handler)).fetch_around(None, ctx.anchor, ctx=ctx)
+        self.assertTrue(all("id=" not in q for q in seen))
+        self.assertTrue(all(f"{k}={json.dumps(v)}" in q for q in seen for k, v in scope.items()))
+        self.assertEqual(m.report["status"], "ok")
+        self.assertEqual([r["labels"]["id"] for r in m["cpu_usage"]], [old["id"], new["id"]])
+        def rogue(req):
+            return httpx.Response(200, json={"status": "success", "data": {"resultType": "matrix", "result": [
+                {"metric": {**old, "target": "leafy-backend"}, "values": [[ctx.anchor.timestamp(), "0.9"]]}]}})
+        m = await MetricsCollector("http://prom", httpx.MockTransport(rogue)).fetch_around(None, ctx.anchor, ctx=ctx)
+        self.assertEqual(m.report["query_status"]["cpu_usage"], "source_mismatch")
+        self.assertNotIn("cpu_usage", m)
 
 
 class NetworkIdentityTests(unittest.IsolatedAsyncioTestCase):

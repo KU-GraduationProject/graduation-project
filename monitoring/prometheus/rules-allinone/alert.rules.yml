@@ -5,9 +5,10 @@ groups:
 - name: aiops-alerts
   rules:
   - alert: HighCpuUsage
-    expr: "sum by (site, name) (\n  irate(container_cpu_usage_seconds_total{id=~\"\
-      /docker/.+\",cpu=\"total\"}[30s])\n  * on(id) group_left(name) container_name_info\n\
-      ) > 0.5 and on(name) container_name_info{name=~\"leafy-frontend|leafy-backend|leafy-db|leafy-minio\"\
+    expr: "sum by (site, name) (\n  irate(container_cpu_usage_seconds_total{job=\"\
+      cadvisor\",id=~\"/docker/.+\",cpu=\"total\"}[30s])\n  * on(id) group_left(name)\
+      \ container_name_info{job=\"pipeline-metadata\"}\n) > 0.5 and on(name) container_name_info{job=\"\
+      pipeline-metadata\",name=~\"leafy-frontend|leafy-backend|leafy-db|leafy-minio\"\
       }\n"
     for: 30s
     labels:
@@ -25,9 +26,10 @@ groups:
       summary: 컨테이너 CPU 사용률 50% 초과
       container: '{{ $labels.name }}'
   - alert: HighMemoryUsage
-    expr: "max by (site, name) (\n  (\n    container_memory_working_set_bytes{id=~\"\
-      /docker/.+\"}\n    / (container_spec_memory_limit_bytes{id=~\"/docker/.+\"}\
-      \ > 0)\n  ) * on(id) group_left(name) container_name_info\n) > 0.85\n"
+    expr: "max by (site, name) (\n  (\n    container_memory_working_set_bytes{job=\"\
+      cadvisor\",id=~\"/docker/.+\"}\n    / (container_spec_memory_limit_bytes{job=\"\
+      cadvisor\",id=~\"/docker/.+\"} > 0)\n  ) * on(id) group_left(name) container_name_info{job=\"\
+      pipeline-metadata\"}\n) > 0.85\n"
     for: 5m
     labels:
       severity: warning
@@ -44,13 +46,14 @@ groups:
       summary: 컨테이너 메모리 사용률(working set) 85% 5분 이상 초과
       container: '{{ $labels.name }}'
   - alert: ContainerRestarted
-    expr: "max by (site, name) (\n  sum_over_time(\n    (\n      (\n        last_over_time(aiops_docker_container_restarts_total{name=\"\
-      leafy-backend\"}[10m])\n        - last_over_time(aiops_docker_container_restarts_total{name=\"\
-      leafy-backend\"}[10m] offset 5s)\n      ) >= 0\n      or\n      (\n        last_over_time(aiops_docker_container_restarts_total{name=\"\
-      leafy-backend\"}[10m])\n        < last_over_time(aiops_docker_container_restarts_total{name=\"\
-      leafy-backend\"}[10m] offset 5s)\n      ) + 0\n    )[10m:5s]\n  )\n) >= 2 or\
-      \ max by (site, name) (\n  changes(aiops_docker_container_started_at_seconds{name=\"\
-      leafy-backend\"}[10m])\n) >= 2\n"
+    expr: "max by (site, name) (\n  sum_over_time(\n    (\n      (\n        last_over_time(aiops_docker_container_restarts_total{job=\"\
+      pipeline-metadata\",name=\"leafy-backend\"}[10m])\n        - last_over_time(aiops_docker_container_restarts_total{job=\"\
+      pipeline-metadata\",name=\"leafy-backend\"}[10m] offset 5s)\n      ) >= 0\n\
+      \      or\n      (\n        last_over_time(aiops_docker_container_restarts_total{job=\"\
+      pipeline-metadata\",name=\"leafy-backend\"}[10m])\n        < last_over_time(aiops_docker_container_restarts_total{job=\"\
+      pipeline-metadata\",name=\"leafy-backend\"}[10m] offset 5s)\n      ) + 0\n \
+      \   )[10m:5s]\n  )\n) >= 2 or max by (site, name) (\n  changes(aiops_docker_container_started_at_seconds{job=\"\
+      pipeline-metadata\",name=\"leafy-backend\"}[10m])\n) >= 2\n"
     for: 0m
     keep_firing_for: 2m
     labels:
@@ -68,10 +71,11 @@ groups:
       summary: 컨테이너 반복 재시작 감지 (10분 내 2회 이상, CrashLoop/OOM 가능성)
       container: '{{ $labels.name }}'
   - alert: HighNetworkReceive
-    expr: "(\n  sum by (name) (\n    rate(container_network_receive_bytes_total{interface!=\"\
-      lo\", id=~\"/docker/.+\", name!=\"\", name=~\"leafy-frontend|leafy-backend|leafy-db|leafy-minio\"\
-      }[1m])\n  ) > 1e7\n) or (\n  (\n    sum without (interface) (\n      rate(container_network_receive_bytes_total{interface!=\"\
-      lo\", id=\"/\"}[1m])\n    ) > 1e7\n  )\n  unless on ()\n  (count(container_network_receive_bytes_total{id=~\"\
+    expr: "(\n  sum by (name) (\n    rate(container_network_receive_bytes_total{job=\"\
+      cadvisor\",interface!=\"lo\", id=~\"/docker/.+\", name!=\"\", name=~\"leafy-frontend|leafy-backend|leafy-db|leafy-minio\"\
+      }[1m])\n  ) > 1e7\n) or (\n  (\n    sum without (interface) (\n      rate(container_network_receive_bytes_total{job=\"\
+      cadvisor\",interface!=\"lo\", id=\"/\"}[1m])\n    ) > 1e7\n  )\n  unless on\
+      \ ()\n  (count(container_network_receive_bytes_total{job=\"cadvisor\",id=~\"\
       /docker/.+\"}) > 0)\n)\n"
     for: 30s
     labels:

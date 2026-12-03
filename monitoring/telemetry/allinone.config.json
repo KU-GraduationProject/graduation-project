@@ -1,0 +1,10 @@
+{
+  "site": "allinone",
+  "source": "allinone-compose",
+  "project": "graduation-project",
+  "targets": {
+    "frontend": "leafy-frontend",
+    "backend": "leafy-backend",
+    "minio": "leafy-minio"
+  }
+}

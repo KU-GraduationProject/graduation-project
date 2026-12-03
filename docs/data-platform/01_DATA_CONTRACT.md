@@ -129,7 +129,7 @@ v1 메트릭 plan은 **실시간 Pipeline과 같은 PromQL·step**(`query_range`
 | `app_log` | binding `logs` (runtime=container) | primary/related |
 | `db_log` | binding `logs` (service=db, runtime=host) | primary/related |
 | `network_event` | `{log_type="network", src_service\|dst_service=…} \| json \| observer=… and observer_instance=…` (collector와 동일) | primary/related |
-| `metric` | binding `metrics` + collector 쿼리 템플릿 | primary/related |
+| `metric` | binding `metrics` + collector 쿼리 템플릿. `gc-telemetry-v1`은 `id`를 생략할 수 있다(올인원 #127). 이때 selector는 job/instance + identity 5개 라벨이고 시리즈의 `id`는 결과 라벨로만 남는다 | primary/related |
 | `rca_result` | `{job="aiops-llm"}` (+ identity label exact) | global |
 | `rca_error` | `{job="aiops-llm-error"}` | global |
 | `fluentd_internal` | `{log_type="fluentd_internal"} \|= "failed to write post"` | global |
