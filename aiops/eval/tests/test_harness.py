@@ -170,6 +170,66 @@ class RunTest(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(d, "summary.json")))
 
 
+class ArmTest(unittest.TestCase):
+    """조치 상한 비교(#122): --arm 이 지침(prompt)과 파서 상한(cap)을 따로 켠다. 대조 픽스처의 RESTART(가짜 답)가 상한 대상이다."""
+
+    def setUp(self):
+        self.fixtures = harness.select(harness.load_fixtures(FIXTURES))
+
+    def run_arm(self, arm):
+        return harness.run(self.fixtures, builders=("v2",), reps=2, chat=fake_chat, arm=arm)
+
+    def control(self, records):
+        return [r for r in records if r["is_control"] and r["valid"]]
+
+    def test_none_is_the_uncapped_baseline(self):
+        records, summary = self.run_arm("none")
+        self.assertNotIn("ESCALATION RULES", records[0]["prompt"]["system"])
+        self.assertTrue(all(r["result"]["action_type"] == "RESTART" for r in self.control(records)))
+        self.assertEqual((summary["v2"]["cap_rate"], summary["v2"]["cap_by_reason"]), (0.0, {}))
+        self.assertTrue(all(r["arm"] == "none" for r in records))
+
+    def test_both_caps_restart_without_degradation_evidence(self):
+        records, summary = self.run_arm("both")
+        self.assertIn("ESCALATION RULES", records[0]["prompt"]["system"])
+        for r in self.control(records):     # 대조 픽스처에는 재시작·5xx·OOM 신호가 없다
+            self.assertFalse(r["evidence_profile"]["service_degraded"])
+            self.assertEqual((r["result"]["action_type"], r["result"]["proposed_action"], r["result"]["cap_reason"]),
+                             ("NOTIFY", "RESTART", "restart_requires_degradation_evidence"))
+            self.assertTrue(r["over_response"])     # NOTIFY 도 정답 NONE 보다 강하다 — 과잉대응은 남는다
+        minio = [r for r in records if r["scenario_id"].startswith("f2_a") and r["valid"]]
+        self.assertTrue(minio)
+        for r in minio:                     # 룰 식 up==0 → 대상 다운 → RESTART 유지
+            self.assertTrue(r["evidence_profile"]["service_degraded"])
+            self.assertEqual((r["result"]["action_type"], r["result"]["cap_reason"]), ("RESTART", None))
+        s = summary["v2"]
+        self.assertEqual(s["cap_rate"], round(2 / 5, 4))        # 유효 5 (대조 2 + 로그인 2 + minio 1) 중 대조 2
+        self.assertEqual(s["cap_harm_rate"], 0.0)
+        self.assertEqual(s["cap_by_reason"], {"restart_requires_degradation_evidence": 2})
+        self.assertIn("조치 상한 적용률", harness.render_table(summary))
+        self.assertIn("cap: restart_requires_degradation_evidence", harness.render_table(summary))
+
+    def test_prompt_and_cap_are_independent(self):
+        records, summary = self.run_arm("prompt")
+        self.assertIn("ESCALATION RULES", records[0]["prompt"]["system"])
+        self.assertEqual(summary["v2"]["cap_rate"], 0.0)
+        records, summary = self.run_arm("cap")
+        self.assertNotIn("ESCALATION RULES", records[0]["prompt"]["system"])
+        self.assertEqual(summary["v2"]["cap_by_reason"], {"restart_requires_degradation_evidence": 2})
+
+    def test_legacy_builder_ignores_prompt_arm(self):
+        records, _ = harness.run(self.fixtures[:1], builders=("legacy",), reps=1, chat=fake_chat, arm="both")
+        self.assertNotIn("ESCALATION RULES", records[0]["prompt"]["system"])
+
+    def test_cli_arm(self):
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(harness, "ollama_chat", return_value=fake_chat), \
+             mock.patch("builtins.print"):
+            self.assertEqual(harness.main(["--fixtures", FIXTURES, "--reps", "1", "--arm", "none", "--out", d]), 0)
+            with open(os.path.join(d, "runs.jsonl"), encoding="utf-8") as fh:
+                self.assertTrue(all(json.loads(line)["arm"] == "none" for line in fh))
+
+
 class ScoreTest(unittest.TestCase):
     def result(self, **kw):
         base = {"analysis_status": "valid", "action_type": "NOTIFY", "action_targets": [], "threat_level": "medium",
@@ -201,6 +261,20 @@ class ScoreTest(unittest.TestCase):
         sc = harness.score(rec)
         self.assertTrue(sc["action_correct"])
         self.assertTrue(sc["action_ideal_correct"])
+
+    def test_cap_harm_when_llm_was_right(self):
+        rec = dict(self.result(action_type="NOTIFY", proposed_action="RESTART",
+                               cap_reason="restart_requires_degradation_evidence"),
+                   scenario_id="f1_c_oom_restart")                 # 정답 RESTART 였는데 상한으로 깎임
+        out = harness.score(rec)
+        self.assertEqual((out["capped"], out["cap_harm"], out["action_correct"], out["under_response"]),
+                         (True, True, False, True))
+        rec = dict(self.result(action_type="NOTIFY", proposed_action="ISOLATE",
+                               cap_reason="isolate_requires_outbound_evidence"),
+                   scenario_id="s1_c_login_bruteforce")             # 정답 NOTIFY — 상한이 정답을 만들었다
+        out = harness.score(rec)
+        self.assertEqual((out["capped"], out["cap_harm"], out["action_correct"]), (True, False, True))
+        self.assertEqual(harness.score(dict(self.result(), scenario_id="s1_c_login_bruteforce"))["capped"], False)
 
     def test_rejected_recommendation_does_not_count_for_ideal_action(self):
         rec = dict(self.result(proposed_action="BLOCK_PATH", recommendation_reason="parameter_not_offered:path"),

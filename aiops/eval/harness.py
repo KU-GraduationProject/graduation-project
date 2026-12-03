@@ -15,6 +15,10 @@ alert 와 observations 만 넘긴다 — scenario_id·variant_id·seed 는 프�
 튜닝/평가 분할: 저장소에 공개된 튜닝 변형(v2.variants.VARIANT_SPECS)이면 tuning, 그 밖은
 eval 로 본다. eval 은 기본 실행에서 빠지고 --include-eval 일 때만 들어간다.
 
+조치 상한 비교(#122): --arm 으로 ESCALATION RULES 지침(prompt)과 파서 상한(cap)을 따로 켠다.
+  none = 둘 다 없음(기준선) | prompt = 지침만 | cap = 상한만(pipeline 기본값) | both = 둘 다
+같은 픽스처에 네 arm 을 돌려 "지침이 모델 판단을 바꿨는지" 와 "상한이 얼마나 받쳐 주는지" 를 분리해 본다.
+
 픽스처 observations 키 (fixtures.capture_on_alert 가 저장할 내용):
   received_at : 경보 수신 시각 (ISO)
   container   : 분석 대상 컨테이너 (없으면 alert.annotations.container)
@@ -28,6 +32,7 @@ eval 로 본다. eval 은 기본 실행에서 빠지고 --include-eval 일 때�
   python -m eval.harness --fixtures ../scenarios/v2/fixtures_data --reps 5
   python -m eval.harness --fixtures DIR --builder both          # legacy vs v2 비교
   python -m eval.harness --fixtures DIR --include-eval          # 평가 분할 포함
+  python -m eval.harness --fixtures DIR --arm none              # 상한·지침 없는 기준선
 """
 
 from __future__ import annotations
@@ -62,6 +67,7 @@ from schemas.llm_output import LLMAnalysisResult, output_schema, parse_analysis 
 from v2 import registry, variants  # noqa: E402
 
 BUILDERS = ("legacy", "v2")
+ARMS = ("none", "prompt", "cap", "both")
 CONTROL_PREFIX = "c_"   # 대조 시나리오 (registry id 규칙)
 # 조치 강도 순위: 과잉/과소 대응 판정용. 같은 순위끼리(PAUSE/ISOLATE)는 오답이지만 과잉·과소는 아니다.
 ACTION_RANK = {"NONE": 0, "NOTIFY": 1, "THROTTLE": 2, "LOCK_ACCOUNT": 2, "KILL_SESSIONS": 2,
@@ -173,7 +179,7 @@ def ollama_chat(url: str, timeout: float = settings.llm_timeout):
 
 
 # ─── 실행·채점 ───────────────────────────────────────────────────────────────
-def run_one(fx: dict, builder: str, prompt: dict, rep: int, seed_base: int, chat) -> dict:
+def run_one(fx: dict, builder: str, prompt: dict, rep: int, seed_base: int, chat, arm: str = "cap") -> dict:
     seed = seed_base + rep
     started = time.monotonic()
     error, data = None, {}
@@ -191,10 +197,13 @@ def run_one(fx: dict, builder: str, prompt: dict, rep: int, seed_base: int, chat
                                 prompt_eval_count=data.get("prompt_eval_count"),
                                 num_ctx=LLM_OPTIONS["num_ctx"], num_predict=LLM_OPTIONS["num_predict"],
                                 target_values=prompt.get("target_values"),
-                                action_candidates=prompt.get("action_candidates"))
+                                action_candidates=prompt.get("action_candidates"),
+                                evidence_profile=prompt.get("evidence_profile"),
+                                escalation=arm in ("cap", "both"))
     record = {
         "fixture": fx["_file"], "scenario_id": fx["scenario_id"], "variant_id": fx.get("variant_id"),
-        "split": fx["_split"], "synthetic": bool(fx.get("synthetic_alert")), "builder": builder, "rep": rep, "seed": seed,
+        "split": fx["_split"], "synthetic": bool(fx.get("synthetic_alert")), "builder": builder, "arm": arm,
+        "rep": rep, "seed": seed, "evidence_profile": prompt.get("evidence_profile"),
         "provider": EVAL_PROVIDER, "model": EVAL_MODEL, "options": dict(LLM_OPTIONS, seed=seed),
         "prompt_tokens_est": est_tokens(prompt["system"] + prompt["user"]), "prompt_eval_count": data.get("prompt_eval_count"),
         "eval_count": data.get("eval_count"), "done_reason": data.get("done_reason"),
@@ -248,7 +257,12 @@ def score(record: dict) -> dict:
         "downgraded": valid and r.get("target_validation") == "downgraded",
         "target_proposed": valid and proposed not in NO_TARGET,
         "target_hallucinated": None, "target_match": None,
+        # 조치 상한 (#122): 걸린 실행 / 상한 때문에 정답을 놓친 실행 (LLM 이 고른 조치가 정답이었는데 NOTIFY 로 깎임)
+        "capped": valid and bool(r.get("cap_reason")),
+        "cap_harm": None,
     }
+    if out["capped"]:
+        out["cap_harm"] = proposed == exp_action and exp_action != "NOTIFY"
     if valid:
         diff = ACTION_RANK[action] - ACTION_RANK[exp_action]
         out["over_response"], out["under_response"] = diff > 0, diff < 0
@@ -260,16 +274,20 @@ def score(record: dict) -> dict:
 
 
 def run(fixtures: list[dict], builders=("v2",), reps: int = 5, seed_base: int = 1000, chat=None,
-        out_dir: str | None = None) -> tuple[list[dict], dict]:
+        out_dir: str | None = None, arm: str = "cap") -> tuple[list[dict], dict]:
     if chat is None:
         chat = ollama_chat(settings.ollama_url)
     records = []
     for fx in fixtures:
         inputs = build_inputs(fx)
         for builder in builders:
+            if builder == "v2":
+                inputs["escalation_rules"] = arm in ("prompt", "both")
+            else:
+                inputs.pop("escalation_rules", None)   # legacy 프롬프트에는 지침 절이 없다
             prompt = make_builder(builder).build(**inputs)
             for rep in range(reps):
-                records.append(run_one(fx, builder, prompt, rep, seed_base, chat))
+                records.append(run_one(fx, builder, prompt, rep, seed_base, chat, arm))
     summary = summarize(records)
     if out_dir:
         write_outputs(records, summary, out_dir)
@@ -328,6 +346,10 @@ def summarize(records: list[dict]) -> dict:
             "confidence_when_action_correct": _dist(r["result"]["confidence"] for r in valid if r["action_correct"]),
             "confidence_when_action_wrong": _dist(r["result"]["confidence"] for r in valid if not r["action_correct"]),
             "prompt_leak_runs": sum(1 for r in recs if r["prompt_leaks"]),
+            # 조치 상한 (#122): 유효한 분석 중 상한에 걸린 비율 / 걸린 것 중 정답을 놓친 비율
+            "cap_rate": _rate(r.get("capped") for r in valid),
+            "cap_harm_rate": _rate(r.get("cap_harm") for r in recs),
+            "cap_by_reason": dict(Counter(r["result"].get("cap_reason") for r in recs if r.get("capped"))),
             "per_scenario_action_accuracy": {
                 sid: _rate(r["action_correct"] for r in recs if r["scenario_id"] == sid)
                 for sid in sorted({r["scenario_id"] for r in recs})},
@@ -346,6 +368,7 @@ _TABLE_ROWS = (
     ("incident_over_response_rate", "사고 과잉대응률"), ("incident_under_response_rate", "사고 과소대응률"),
     ("invalid_rate", "invalid 비율"), ("input_truncated_rate", "입력 잘림 비율"),
     ("prompt_leak_runs", "프롬프트 누출 실행 수"),
+    ("cap_rate", "조치 상한 적용률"), ("cap_harm_rate", "상한으로 정답 놓친 비율"),
 )
 
 
@@ -366,6 +389,9 @@ def render_table(summary: dict) -> str:
     for reason in sorted({k for b in builders for k in summary[b]["downgrade_by_reason"]}):
         lines.append(f"| downgrade: {reason} | " + " | ".join(
             str(summary[b]["downgrade_by_reason"].get(reason, 0)) for b in builders) + " |")
+    for reason in sorted({k for b in builders for k in summary[b].get("cap_by_reason", {})}):
+        lines.append(f"| cap: {reason} | " + " | ".join(
+            str(summary[b].get("cap_by_reason", {}).get(reason, 0)) for b in builders) + " |")
     reasons = sorted({k for b in builders for k in summary[b]["invalid_by_reason"]})
     for reason in reasons:
         lines.append(f"| invalid: {reason} | " + " | ".join(
@@ -391,6 +417,8 @@ def main(argv=None) -> int:
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--seed-base", type=int, default=1000)
     ap.add_argument("--include-eval", action="store_true", help="평가 분할 픽스처도 포함")
+    ap.add_argument("--arm", choices=ARMS, default="cap",
+                    help="조치 상한 비교: none(기준선) | prompt(지침만) | cap(상한만, 기본 = pipeline 동작) | both(둘 다)")
     ap.add_argument("--ollama-url", default=os.getenv("OLLAMA_URL", "http://localhost:11434"))
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)
@@ -402,7 +430,7 @@ def main(argv=None) -> int:
     builders = BUILDERS if args.builder == "both" else (args.builder,)
     out = args.out or os.path.join(_HERE, "results",
                                    "harness_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-    _, summary = run(fixtures, builders, args.reps, args.seed_base, ollama_chat(args.ollama_url), out)
+    _, summary = run(fixtures, builders, args.reps, args.seed_base, ollama_chat(args.ollama_url), out, args.arm)
     print(render_table(summary))
     print(f"결과: {out}")
     return 0

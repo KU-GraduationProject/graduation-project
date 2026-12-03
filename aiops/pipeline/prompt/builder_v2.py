@@ -12,6 +12,10 @@ legacy(prompt/builder.py) 대비 바뀐 점 — 11-01 측정에서 드러난 결
   - 시각은 모두 UTC(Z) 로 표기한다.
 
 입력에는 경보 시점 관측만 들어간다. 시나리오 이름·정답·변형 정보는 이 모듈에 전달되지 않는다.
+
+조치 상한(#122): system 프롬프트에 ESCALATION RULES(조치의 성립 조건)를 넣고, 같은 관측 입력에서
+evidence_profile(service_degraded·outbound_suspicious·resource_pressure)을 결정적으로 계산해 돌려준다.
+파서(schemas/escalation.py)가 이 신호로 고위험 조치에 상한을 건다. LLM 출력은 신호 계산에 쓰지 않는다.
 """
 
 from __future__ import annotations
@@ -70,6 +74,21 @@ ACTION GUIDE:
 
 Input marked "truncated", "omitted" or "value lookup failed" is incomplete: say so and lower confidence instead of guessing."""
 
+
+# 조치의 성립 조건 (#122). 11-30·12-01 측정에서 LLM 은 들어오는 공격·의존 장애·정상 부하에 ISOLATE·RESTART·
+# RECREATE 를 골랐다 — ACTION GUIDE 한 줄 설명에는 "언제 그 조치가 성립하는가" 가 없었기 때문이다.
+# 파서 상한(schemas/escalation.py)과 짝이다: 지침은 모델 판단을 바꾸고, 상한은 모델이 무시할 때 받친다.
+ESCALATION_RULES = """
+
+ESCALATION RULES (apply in order):
+1. Choose the least disruptive action that addresses the evidence; when unsure, choose the less disruptive one.
+2. While the service still answers requests normally (2xx continue, no 5xx surge, no restart or out-of-memory event), do not choose RESTART, RECREATE, ROLLBACK, PAUSE or ISOLATE.
+3. An attack arriving from outside (4xx scanning, injection or traversal attempts, repeated login failures) against a healthy service is NOTIFY, or LOCK_ACCOUNT when the attacked account is listed in ACTION TARGETS. Isolating or restarting the target does not stop an external attacker; it only cuts off legitimate users.
+4. ISOLATE or PAUSE only when the container itself is the source of suspicious traffic: its NETWORK flows marked allowlist=VIOLATION, an internal port scan, or a large outbound transfer.
+5. RESTART only when the service itself has failed: restart or out-of-memory events, 5xx responses, failed health checks. Connection refused or timeouts toward another service are a dependency failure that a restart does not fix: NOTIFY.
+6. RECREATE or ROLLBACK only with evidence of a deployment, configuration or image change, or of tampering inside the container.
+7. incident_class benign and threat_level low each allow only NONE or NOTIFY.
+8. threat_level: low = attempts blocked, nothing affected; medium = partial success, degraded performance or an attempt in progress; high = service impact or a confirmed compromise indicator; critical = exfiltration or container escape in progress. Attack keywords alone do not make it high."""
 
 # 관측 대상이 호스트(예: 호스트 PostgreSQL)일 때. Docker 조치 대상이 아니다.
 HOST_NOTE = ("\n\nThe alert target is a host, not a Docker container: action_type must be NONE or NOTIFY, "
@@ -510,14 +529,132 @@ def _recommend_section(identity, alert_labels: dict, alert_text: str, paths: dic
     return "\n".join(lines), candidates, omitted
 
 
+# ─── 관측 신호 (조치 상한용, #122) ─────────────────────────────────────────────
+# 전부 관측 입력에서만 계산한다. LLM 출력·시나리오 이름·정답은 쓰지 않는다. 수집 실패는 거짓(fail closed).
+DEGRADED_LINES_MIN = 3            # 5xx 또는 ERROR+예외 줄이 이만큼 있어야 "저하" 로 본다
+MEMORY_PRESSURE_RATIO = 0.9       # memory_working_set / memory_limit
+CPU_PRESSURE_CORES = 0.8          # cpu_usage (cores)
+_SEVERE_LEVELS = {"ERROR", "FATAL", "PANIC", "CRITICAL", "SEVERE"}
+_CRASH_TEXT = re.compile(r"(?i)\b(?:oom\w*|out ?of ?memory\w*|killed process|exited with code|container died)\b")
+# 룰 식의 데이터 채널: 컨테이너 재시작·메모리 메트릭·대상 다운(up==0, absent) / 컨테이너 자신의 네트워크 흐름 / 자원 메트릭
+_DEGRADATION_EXPR = re.compile(r"container_restarts_total|memory_working_set|\bup\{[^}]*\}\s*==\s*0|\babsent\(")
+_NETWORK_EXPR = re.compile(r'log_type="network"|event_type="connection|container_network_|dst_ip')
+_RESOURCE_EXPR = re.compile(r"container_cpu_usage_seconds_total|memory_working_set")
+
+
+def _json_record(entry: dict) -> dict | None:
+    try:
+        rec = json.loads(entry.get("line", ""))
+    except (TypeError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _series_values(metrics: dict, name: str) -> list[float]:
+    """첫 시계열의 값 목록 (None 제외). 없으면 []."""
+    for series in (metrics or {}).get(name) or []:
+        vals = [p["v"] for p in series.get("values", []) if p.get("v") is not None]
+        if vals:
+            return vals
+    return []
+
+
+def evidence_profile(alert_labels: dict, rule, metrics: dict, logs: list, network, policy=None) -> dict:
+    """
+    관측 입력 -> {"service_degraded", "outbound_suspicious", "resource_pressure": bool, "basis": [근거]}.
+    basis 는 어느 입력이 신호를 켰는지 짧은 코드로 남긴다 (Loki 기록·사후 분석용).
+
+    service_degraded   : 5xx 줄 ≥ DEGRADED_LINES_MIN / ERROR 급이면서 예외·스택이 있는 줄 ≥ DEGRADED_LINES_MIN /
+                         OOM·killed·exited 텍스트 / restart_count 가 창 안에서 증가 / 메모리가 limit 의 90% 이상 /
+                         경보 룰 식이 재시작·메모리 메트릭이거나 대상 다운(up==0·absent)
+    outbound_suspicious: NETWORK 흐름 중 출발지가 경보 대상 서비스이고 allowlist 위반 / 경보 룰 식이 네트워크 채널 /
+                         경보 라벨에 v2_dst_ip (네트워크 룰이 붙인 목적지)
+    resource_pressure  : cpu_usage 피크 ≥ CPU_PRESSURE_CORES / 메모리 비율 ≥ MEMORY_PRESSURE_RATIO / 룰 식이 자원 메트릭
+                         (1차 구현에서는 기록만 한다 — THROTTLE 상한은 두지 않는다)
+    """
+    basis = []
+    expr = (getattr(rule, "expr", None) or "") if rule is not None else ""
+
+    status_5xx = severe_exc = 0
+    crash_text = False
+    for e in logs or ():
+        rec = _json_record(e)
+        if rec is None:
+            crash_text = crash_text or bool(_CRASH_TEXT.search(str(e.get("line", ""))))
+            continue
+        try:
+            status = int(rec.get("status"))
+        except (TypeError, ValueError):
+            status = None
+        if status is not None and status >= 500:
+            status_5xx += 1
+        level = str(rec.get("level") or rec.get("error_severity") or "").upper()
+        if level in _SEVERE_LEVELS and (rec.get("exception_class") or rec.get("stack_trace")):
+            severe_exc += 1
+        if not crash_text and _CRASH_TEXT.search(str(rec.get("message", ""))):
+            crash_text = True
+    if status_5xx >= DEGRADED_LINES_MIN:
+        basis.append(f"logs:5xx={status_5xx}")
+    if severe_exc >= DEGRADED_LINES_MIN:
+        basis.append(f"logs:error_exception={severe_exc}")
+    if crash_text:
+        basis.append("logs:crash_text")
+
+    restarts = _series_values(metrics, "restart_count")
+    if restarts and restarts[-1] > restarts[0]:
+        basis.append(f"metrics:restart_count+{_num(restarts[-1] - restarts[0])}")
+    working, limit = _series_values(metrics, "memory_working_set"), _series_values(metrics, "memory_limit")
+    mem_ratio = (working[-1] / limit[-1]) if working and limit and limit[-1] > 0 else None
+    if mem_ratio is not None and mem_ratio >= MEMORY_PRESSURE_RATIO:
+        basis.append(f"metrics:memory_ratio={mem_ratio:.2f}")
+    if _DEGRADATION_EXPR.search(expr):
+        basis.append("rule:degradation_metric")
+    service_degraded = any(b.startswith(("logs:", "metrics:restart_count", "metrics:memory_ratio", "rule:degradation"))
+                           for b in basis)
+
+    outbound = []
+    service = getattr(network, "service", None)
+    if policy is not None and service:
+        for event in getattr(network, "events", ()) or ():
+            if event.get("src_service") != service:
+                continue
+            try:
+                decision = policy.evaluate(event)
+            except Exception:
+                continue
+            if decision.applicable and not decision.authorized:
+                outbound.append("network:allowlist_violation")
+                break
+    if _NETWORK_EXPR.search(expr):
+        outbound.append("rule:network_channel")
+    if any(k in alert_labels for k in ("v2_dst_ip", "dst_ip")):
+        outbound.append("alert:dst_ip_label")
+    basis.extend(outbound)
+
+    cpu = _series_values(metrics, "cpu_usage")
+    pressure = []
+    if cpu and max(cpu) >= CPU_PRESSURE_CORES:
+        pressure.append(f"metrics:cpu_peak={_num(max(cpu))}")
+    if mem_ratio is not None and mem_ratio >= MEMORY_PRESSURE_RATIO:
+        pressure.append("metrics:memory_pressure")
+    if _RESOURCE_EXPR.search(expr):
+        pressure.append("rule:resource_metric")
+    basis.extend(p for p in pressure if p not in basis)
+
+    return {"service_degraded": service_degraded, "outbound_suspicious": bool(outbound),
+            "resource_pressure": bool(pressure), "basis": basis}
+
+
 class PromptBuilderV2:
     def build(self, alert, metrics: dict, logs: list[dict], container_name: str | None = None,
               network=None, rule=None, received_at=None, log_meta: dict | None = None,
-              policy=None, identity=None, evidence_sources=None) -> dict:
+              policy=None, identity=None, evidence_sources=None, escalation_rules: bool = False) -> dict:
         """
         반환: system, user, evidence_ids(프롬프트에 붙인 ID), target_values({증거 ID: 대상 후보}),
-        action_candidates({2차 조치: {파라미터: {값: [근거 증거 ID]}}}), truncated(섹션 하나라도 잘림),
-        sections(섹션별 추정 토큰·예산·잘림·생략 수), builder="v2".
+        action_candidates({2차 조치: {파라미터: {값: [근거 증거 ID]}}}), evidence_profile(관측 신호, #122),
+        truncated(섹션 하나라도 잘림), sections(섹션별 추정 토큰·예산·잘림·생략 수), builder="v2".
+        escalation_rules=True 면 system 끝에 ESCALATION_RULES 지침을 붙인다. 기본 False: 12-03 측정에서 지침은 과잉대응을
+        조금만 줄이고 입력 잘림·홀드아웃 악화를 냈다(docs/llm/ESCALATION_POLICY.md 6절). 하네스 --arm prompt|both 가 켠다.
         """
         if policy is None:
             from prompt.builder import _load_policy
@@ -548,7 +685,7 @@ class PromptBuilderV2:
             sections[name] = {"tokens_est": est_tokens(text), "budget": SECTION_BUDGETS[name],
                               "truncated": truncated, "omitted": omitted}
         user = "\n".join(texts) + "\n\nAnalyze the above data and respond with JSON only."
-        system = SYSTEM_PROMPT_V2
+        system = SYSTEM_PROMPT_V2 + (ESCALATION_RULES if escalation_rules else "")
         if identity is not None and getattr(identity, "runtime", None) == "host":
             system += HOST_NOTE
         return {
@@ -557,6 +694,7 @@ class PromptBuilderV2:
             "evidence_ids": evidence_ids,
             "target_values": target_values,
             "action_candidates": action_candidates,
+            "evidence_profile": evidence_profile(_labels(alert), rule, metrics, logs or [], network, policy),
             "truncated": any(s["truncated"] for s in sections.values()),
             "sections": sections,
             "builder": "v2",

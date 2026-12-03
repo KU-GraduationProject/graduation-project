@@ -22,6 +22,9 @@ invalid_type:<f>, unknown_evidence:<id>
 조치 대상 형식(관측 target 이름 | account:<id>)이 틀리면 분석 무효다(invalid_enum:action_targets).
 형식은 맞지만 증거에 근거가 없으면(schemas/targets.py) analysis_status 는 valid 로 두고
 NOTIFY 로 낮춘 뒤 target_validation=downgraded, target_reason, proposed_action 을 남긴다.
+
+조치 상한(schemas/escalation.py, #122): 대상 검증까지 통과한 1차 조치라도 관측 신호(evidence_profile)가
+받쳐 주지 않는 고위험 조치는 NOTIFY 로 낮추고 proposed_action·cap_reason 을 남긴다. 분석은 유효하다.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from schemas.actions import (ACTION_PARAMETERS, ACTION_TYPES, INCIDENT_CLASSES, LLM_ACTION_TYPES, NO_TARGET_ACTIONS,
                              RECOMMEND_ACTIONS, TARGET_PATTERN, THREAT_LEVELS)
+from schemas.escalation import apply_cap
 from schemas.recommend import validate_recommendation
 from schemas.targets import candidates, validate_targets
 
@@ -52,7 +56,7 @@ LLM_FIELDS = ("root_cause", "incident_class", "action_type", "action_targets", "
 TARGET_VALIDATIONS = ("validated", "downgraded", "not_applicable", "unchecked")
 # 파서가 채우는 메타데이터. LLM 이 보내도 버린다.
 PARSER_FIELDS = ("analysis_status", "invalid_reasons", "target_validation", "target_reason", "proposed_action",
-                 "recommended_action", "recommendation_reason")
+                 "recommended_action", "recommendation_reason", "cap_reason")
 
 
 class LLMAnalysisResult(BaseModel):
@@ -83,6 +87,7 @@ class LLMAnalysisResult(BaseModel):
     proposed_action: str | None = None   # NOTIFY 로 낮추기 전 LLM 이 고른 조치
     recommended_action: str | None = None     # 검증을 통과한 2차 조치 (실행하지 않는 권장)
     recommendation_reason: str | None = None  # 2차 조치 검증 실패 사유
+    cap_reason: str | None = None             # 조치 상한에 걸려 NOTIFY 로 낮춘 사유 (schemas/escalation.py)
 
     @classmethod
     def invalid(cls, reasons: list[str], detail: str = "") -> "LLMAnalysisResult":
@@ -99,7 +104,7 @@ class LLMAnalysisResult(BaseModel):
             action_targets=[], target_evidence=[], threat_level="medium", evidence=[], confidence=0.0,
             action_parameters={}, analysis_status="invalid", invalid_reasons=list(reasons),
             target_validation="not_applicable", target_reason=None, proposed_action=None,
-            recommended_action=None, recommendation_reason=None)
+            recommended_action=None, recommendation_reason=None, cap_reason=None)
 
 
 def _parameters_schema(action_candidates: dict) -> dict:
@@ -173,12 +178,16 @@ def parse_analysis(content: str | None, *, evidence_ids: list[str] | None,
                    done_reason: str | None = None, prompt_eval_count: int | None = None,
                    num_ctx: int = 4096, num_predict: int = 400,
                    target_values: dict | None = None,
-                   action_candidates: dict | None = None) -> LLMAnalysisResult:
+                   action_candidates: dict | None = None,
+                   evidence_profile: dict | None = None,
+                   escalation: bool = True) -> LLMAnalysisResult:
     """
     LLM 응답 본문 -> LLMAnalysisResult. 실패하면 invalid 결과를 돌려준다 (예외 없음).
     evidence_ids 가 None 이면(legacy 프롬프트: ID 없음) evidence 를 ID 로 검사하지 않는다.
     target_values({증거 ID: [그 항목에 나온 대상 값]})가 있으면 대상을 검증해 필요하면 NOTIFY 로 낮춘다.
     2차 조치는 action_candidates 와 대조해 권장으로 기록하거나 거부한다 — 어느 쪽이든 NOTIFY 다.
+    escalation 이면 마지막으로 조치 상한(schemas/escalation.py)을 건다. evidence_profile(builder 가 계산한 관측
+    신호)이 None 이면 LLM 출력만 보는 규칙(benign·low)만 적용된다. escalation=False 는 평가 하네스의 대조군용이다.
     """
     reasons = []
     if truncation_reason(done_reason, prompt_eval_count, num_ctx, num_predict):
@@ -223,9 +232,9 @@ def parse_analysis(content: str | None, *, evidence_ids: list[str] | None,
         return validate_recommendation(result, target_values, action_candidates)
     result = result.model_copy(update={"action_parameters": {}})
     if target_values is not None:
-        return validate_targets(result, target_values)
-    # legacy: 대상 근거를 검사할 수 없다. NONE·NOTIFY 는 시스템을 바꾸지 않으므로 대상을 비운다
-    if result.action_type in NO_TARGET_ACTIONS:
-        return result.model_copy(update={"action_targets": [], "target_evidence": [],
-                                         "target_validation": "not_applicable"})
-    return result
+        result = validate_targets(result, target_values)
+    elif result.action_type in NO_TARGET_ACTIONS:
+        # legacy: 대상 근거를 검사할 수 없다. NONE·NOTIFY 는 시스템을 바꾸지 않으므로 대상을 비운다
+        result = result.model_copy(update={"action_targets": [], "target_evidence": [],
+                                           "target_validation": "not_applicable"})
+    return apply_cap(result, evidence_profile) if escalation else result
