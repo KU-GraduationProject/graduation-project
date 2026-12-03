@@ -281,6 +281,29 @@ services:
       - mgmt-net
     restart: unless-stopped
 
+  # 컨테이너 지표 증거 수집기 (#127). 분리 구성과 같은 exporter.py로 위 cAdvisor의 /docker/<id>를
+  # Docker API의 전체 ID·compose project/service·이름과 매 수집마다 대조한 뒤
+  # site/source/service/runtime/target 라벨을 붙인다. RCA 관측 바인딩(gc-telemetry-v1)이 이것만 조회한다.
+  # 설정은 생성물(tools/rulepack/generate_v2_allinone.py). 포트는 열지 않는다(Prometheus만 mgmt-net으로 수집).
+  leafy-telemetry:
+    build:
+      context: ./deploy/leafy-pc/telemetry
+      args:
+        PYTHON_IMAGE: python:3.11-slim
+    container_name: leafy-telemetry
+    command: ["--config", "/config/config.json", "--cadvisor", "http://cadvisor:8080/metrics", "--listen", "0.0.0.0"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./monitoring/telemetry/allinone.config.json:/config/config.json:ro
+    networks:
+      - mgmt-net
+    depends_on:
+      - cadvisor
+    restart: unless-stopped
+
   nginx-exporter:
     image: nginx/nginx-prometheus-exporter:latest
     container_name: nginx-exporter

@@ -24,9 +24,9 @@ groups:
       description: Database rows visited per second, not rows exfiltrated. Backup
         can also match.
   - alert: CpuSaturationWithoutTraffic
-    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total"}[30s])
-      * on(id) group_left(name) container_name_info{name="leafy-frontend"}) > 0.5)
-      and on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
+    expr: (sum(irate(container_cpu_usage_seconds_total{job="cadvisor",id=~"/docker/.+",cpu="total"}[30s])
+      * on(id) group_left(name) container_name_info{job="pipeline-metadata",name="leafy-frontend"})
+      > 0.5) and on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
       offset 2m)) + 1)
     for: 2m
     labels:
@@ -44,9 +44,9 @@ groups:
       description: Container CPU >0.5 core for 2m while nginx request rate did not
         increase (process-driven load suspect).
   - alert: CpuSaturationWithoutTraffic
-    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total"}[30s])
-      * on(id) group_left(name) container_name_info{name="leafy-backend"}) > 0.5)
-      and on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
+    expr: (sum(irate(container_cpu_usage_seconds_total{job="cadvisor",id=~"/docker/.+",cpu="total"}[30s])
+      * on(id) group_left(name) container_name_info{job="pipeline-metadata",name="leafy-backend"})
+      > 0.5) and on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
       offset 2m)) + 1)
     for: 2m
     labels:
@@ -64,9 +64,9 @@ groups:
       description: Container CPU >0.5 core for 2m while nginx request rate did not
         increase (process-driven load suspect).
   - alert: CpuSaturationWithoutTraffic
-    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total"}[30s])
-      * on(id) group_left(name) container_name_info{name="leafy-minio"}) > 0.5) and
-      on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
+    expr: (sum(irate(container_cpu_usage_seconds_total{job="cadvisor",id=~"/docker/.+",cpu="total"}[30s])
+      * on(id) group_left(name) container_name_info{job="pipeline-metadata",name="leafy-minio"})
+      > 0.5) and on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
       offset 2m)) + 1)
     for: 2m
     labels:
@@ -84,9 +84,9 @@ groups:
       description: Container CPU >0.5 core for 2m while nginx request rate did not
         increase (process-driven load suspect).
   - alert: CpuSaturationWithoutTraffic
-    expr: (sum(irate(container_cpu_usage_seconds_total{id=~"/docker/.+",cpu="total"}[30s])
-      * on(id) group_left(name) container_name_info{name="leafy-db"}) > 0.5) and on()
-      (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
+    expr: (sum(irate(container_cpu_usage_seconds_total{job="cadvisor",id=~"/docker/.+",cpu="total"}[30s])
+      * on(id) group_left(name) container_name_info{job="pipeline-metadata",name="leafy-db"})
+      > 0.5) and on() (sum(rate(nginx_http_requests_total[1m])) <= 1.5 * sum(rate(nginx_http_requests_total[30m]
       offset 2m)) + 1)
     for: 2m
     labels:
